@@ -54,6 +54,55 @@ func scanCompanionInstallDir() string {
 	return ""
 }
 
+// Never rewrite a running Electron app or its proxy executable. Match the
+// installation directory, including versioned child processes, rather than PIDs
+// guessed from window titles.
+func requireCompanionStopped(installDir string) error {
+	if installDir == "" {
+		return nil
+	}
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return fmt.Errorf("无法检查直播伴侣进程，请关闭伴侣后重试：%w", err)
+	}
+	defer windows.CloseHandle(snapshot)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		image := companionProcessImage(entry.ProcessID)
+		if image != "" && pathInsideCompanion(installDir, image) {
+			return fmt.Errorf("请先断开连接并完全退出直播伴侣（含托盘），再安装或移除补丁；仍有进程 PID %d", entry.ProcessID)
+		}
+		name := windows.UTF16ToString(entry.ExeFile[:])
+		if image == "" && (strings.EqualFold(name, shellProcess) || strings.Contains(name, "直播伴侣")) {
+			return fmt.Errorf("无法确认伴侣/代理进程已退出，请关闭后重试（PID %d）", entry.ProcessID)
+		}
+	}
+	if err != windows.ERROR_NO_MORE_FILES {
+		return fmt.Errorf("检查伴侣进程失败：%w", err)
+	}
+	return nil
+}
+
+func pathInsideCompanion(root, image string) bool {
+	rel, err := filepath.Rel(filepath.Clean(root), filepath.Clean(image))
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func companionProcessImage(pid uint32) string {
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(handle)
+	buffer := make([]uint16, 32768)
+	length := uint32(len(buffer))
+	if windows.QueryFullProcessImageName(handle, 0, &buffer[0], &length) != nil {
+		return ""
+	}
+	return windows.UTF16ToString(buffer[:length])
+}
+
 func getSystemProxy() (proxySnapshot, error) {
 	k, err := registry.OpenKey(registry.CURRENT_USER,
 		`Software\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.QUERY_VALUE)

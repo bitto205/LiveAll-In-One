@@ -46,6 +46,7 @@
 #include <cmath>
 
 #include "tools_common.cpp"
+#include "big_screen.cpp"
 #include "../resources/cpp/gift.cpp"
 #include "../resources/cpp/skin.cpp"
 #include "../util/gift_widgets.cpp"
@@ -63,6 +64,7 @@ using liveaio::util::prepareAppAlphaFormat;
 #include "danmu_tool.cpp"
 #include "overtime_tool.cpp"
 #include "leaf_tool.cpp"
+#include "lyrics_tool.cpp"
 #include "liveaio_tools_api.h"
 
 namespace liveaio::tools {
@@ -111,6 +113,8 @@ public:
             panel = createOvertimeTool(core_, static_cast<ot::OvertimeToolRuntime*>(entry->runtime));
         } else if (id == QStringLiteral("leaf")) {
             panel = leaf::createLeafTool(core_, static_cast<leaf::LeafToolRuntime*>(entry->runtime));
+        } else if (id == QStringLiteral("lyrics")) {
+            panel = new lyrics::LyricsPanel(core_, static_cast<lyrics::LyricsRuntime*>(entry->runtime));
         }
         if (!panel) return false;
 
@@ -129,12 +133,25 @@ public:
 
     bool overlayCommand(const QString& id, const QString& action) {
         ensureCore();
-        const OverlayToolId tool = id == QStringLiteral("danmu")
-            ? OverlayToolId::Danmu
-            : id == QStringLiteral("overtime") ? OverlayToolId::Overtime
-            : id == QStringLiteral("leaf") ? OverlayToolId::Leaf
-            : OverlayToolId::None;
+        if (id.startsWith(QLatin1String("screen:"))) {
+            auto& host = OverlayHostService::instance();
+            const auto screen = id.mid(7);
+            if (action == QLatin1String("close")
+                || (action == QLatin1String("toggle") && host.isBigScreenOpen(screen))) {
+                host.closeBigScreen(screen);
+                return true;
+            }
+            const auto openTool = [this](const QString& tool) {
+                return overlayCommand(tool, QStringLiteral("open"));
+            };
+            if (action != QLatin1String("open") && action != QLatin1String("toggle")) {
+                return host.editBigScreen(screen, action, openTool);
+            }
+            return host.openBigScreen(screen, openTool);
+        }
+        const OverlayToolId tool = overlayIdFor(id);
         if (tool == OverlayToolId::None) return false;
+        if (!OverlayHostService::instance().screenOwner(tool).isEmpty()) return false;
 
         // 双入口 ensure：托盘/按钮路径与设置页一样先拉起实例。
         ToolEntry* entry = ensureEntry(id);
@@ -144,19 +161,8 @@ public:
 
         auto& host = OverlayHostService::instance();
         const bool active = host.isToolActive(tool);
-        if (action == QStringLiteral("open")) {
-            if (active) return true;
-        } else if (action == QStringLiteral("toggle")) {
-            if (id == QStringLiteral("danmu")) {
-                static_cast<DanmuToolRuntime*>(entry->runtime)->toggleOverlay(nullptr);
-            } else if (id == QStringLiteral("overtime")) {
-                static_cast<ot::OvertimeToolRuntime*>(entry->runtime)
-                    ->toggleOverlay(ot::loadSettings(), nullptr);
-            } else {
-                static_cast<leaf::LeafToolRuntime*>(entry->runtime)->toggleOverlay(nullptr);
-            }
-            return true;
-        } else {
+        if (action == QStringLiteral("open") && active) return true;
+        if (action != QStringLiteral("open") && action != QStringLiteral("toggle")) {
             return host.command(tool, action);
         }
 
@@ -165,19 +171,19 @@ public:
         } else if (id == QStringLiteral("overtime")) {
             static_cast<ot::OvertimeToolRuntime*>(entry->runtime)
                 ->toggleOverlay(ot::loadSettings(), nullptr);
-        } else {
+        } else if (tool == OverlayToolId::Leaf) {
             static_cast<leaf::LeafToolRuntime*>(entry->runtime)->toggleOverlay(nullptr);
+        } else {
+            static_cast<lyrics::LyricsRuntime*>(entry->runtime)->toggleOverlay();
         }
         return true;
     }
 
     int overlayState(const QString& id) {
-        const OverlayToolId tool = id == QStringLiteral("danmu")
-            ? OverlayToolId::Danmu
-            : id == QStringLiteral("overtime") ? OverlayToolId::Overtime
-            : id == QStringLiteral("leaf") ? OverlayToolId::Leaf
-            : OverlayToolId::None;
-        return OverlayHostService::instance().stateBits(tool);
+        if (id.startsWith(QLatin1String("screen:"))) {
+            return OverlayHostService::instance().bigScreenState(id.mid(7));
+        }
+        return OverlayHostService::instance().stateBits(overlayIdFor(id));
     }
 
     void refreshOpenPanelsTheme() {
@@ -207,7 +213,7 @@ public:
             ToolEntry& entry = entries_[id];
             entry.panel = nullptr;
             entry.demandOn = false;
-            publishToolDemand(id, false);
+            if (id != QStringLiteral("lyrics")) publishToolDemand(id, false);
             if (entry.runtime) {
                 entry.runtime->deleteLater();
                 entry.runtime = nullptr;
@@ -240,10 +246,7 @@ private:
     }
 
     static OverlayToolId overlayIdFor(const QString& id) {
-        if (id == QStringLiteral("danmu")) return OverlayToolId::Danmu;
-        if (id == QStringLiteral("overtime")) return OverlayToolId::Overtime;
-        if (id == QStringLiteral("leaf")) return OverlayToolId::Leaf;
-        return OverlayToolId::None;
+        return OverlayHostService::toolFromKey(id);
     }
 
     void prepOverlayShell(const QString& id) {
@@ -253,6 +256,7 @@ private:
     }
 
     void publishDemand(const QString& id, bool active) {
+        if (id == QStringLiteral("lyrics")) return;
         if (entries_.contains(id)) {
             ToolEntry& entry = entries_[id];
             if (entry.demandOn == active) return;
@@ -273,6 +277,8 @@ private:
             entry.runtime = createOvertimeRuntime(this, [this, id]() { tryReleaseTool(id); });
         } else if (id == QStringLiteral("leaf")) {
             entry.runtime = leaf::createLeafRuntime(this, [this, id]() { tryReleaseTool(id); });
+        } else if (id == QStringLiteral("lyrics")) {
+            entry.runtime = new lyrics::LyricsRuntime(this, [this, id]() { tryReleaseTool(id); });
         } else if (id != QStringLiteral("memo")) {
             return nullptr;
         }
@@ -293,7 +299,7 @@ private:
         if (entry.panel) return;
         if (entry.runtime && entry.runtime->isOverlayActive()) return;
         entry.demandOn = false;
-        publishToolDemand(id, false);
+        if (id != QStringLiteral("lyrics")) publishToolDemand(id, false);
         if (entry.runtime) {
             entry.runtime->deleteLater();
             entry.runtime = nullptr;
@@ -376,6 +382,17 @@ extern "C" LIVEAIO_TOOLS_API int LiveAIO_ToolsOverlayState(const char* tool_id) 
     if (!QApplication::instance()) return 0;
     const QString id = QString::fromUtf8(tool_id ? tool_id : "").trimmed();
     return liveaio::tools::ToolsSession::instance().overlayState(id);
+}
+
+extern "C" LIVEAIO_TOOLS_API const char* LiveAIO_ToolsBigScreens() {
+    static thread_local QByteArray snapshot;
+    snapshot = QJsonDocument(QJsonArray::fromVariantList(
+        liveaio::tools::OverlayHostService::instance().bigScreenOverview())).toJson(QJsonDocument::Compact);
+    return snapshot.constData();
+}
+
+extern "C" LIVEAIO_TOOLS_API QWidget* LiveAIO_ToolsOverlayDemo(QWidget* parent) {
+    return liveaio::tools::createOverlayDemo(parent);
 }
 
 extern "C" LIVEAIO_TOOLS_API void LiveAIO_ToolsApplyTheme(const char* theme_name) {

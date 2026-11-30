@@ -1029,7 +1029,7 @@ class DropPopup final : public QFrame {
 public:
     // 置顶：悬浮窗（捡叶子/加班机等）是 StaysOnTop 窗口，
     // 普通 Popup 会被它压住，看起来就是下拉被挡掉一块。
-    DropPopup() : QFrame(nullptr, Qt::Popup | Qt::FramelessWindowHint
+    explicit DropPopup(QWidget* parent = nullptr) : QFrame(parent, Qt::Popup | Qt::FramelessWindowHint
                                       | Qt::NoDropShadowWindowHint
                                       | Qt::WindowStaysOnTopHint) {
         setAttribute(Qt::WA_TranslucentBackground);
@@ -1055,14 +1055,14 @@ public:
     // maxHeight：可用空间上限，超出则内部滚动，绝不越过屏幕边界。
     void setItems(const QStringList& items, const QString& current,
                   const std::function<void(const QString&)>& onSelect, int width,
-                  int maxHeight) {
+                  int maxHeight, const QStringList& disabled = {}) {
         while (QLayoutItem* item = lay_->takeAt(0)) {
             if (QWidget* w = item->widget()) w->deleteLater();
             delete item;
         }
         const ThemePalette& C = theme();
         QStringList ordered;
-        ordered << current;
+        if (!current.isEmpty() || items.contains(current)) ordered << current;
         for (const QString& t : items) {
             if (t != current) ordered << t;
         }
@@ -1071,13 +1071,15 @@ public:
             btn->setFlat(true);
             btn->setCursor(Qt::PointingHandCursor);
             suppressButtonFocus(btn);
+            btn->setEnabled(!disabled.contains(text));
             const bool isCurrent = (text == current);
             btn->setStyleSheet(QStringLiteral(
                 "QPushButton { background: transparent; color: %1; border: none;"
                 " border-radius: 5px; text-align: left; padding: 0 10px;"
                 " font-weight: %2; }"
                 "QPushButton:hover { background: %3; }"
-            ).arg(C.text, isCurrent ? QStringLiteral("600") : QStringLiteral("400"), C.hover));
+                "QPushButton:disabled { color: %4; background: transparent; }"
+            ).arg(C.text, isCurrent ? QStringLiteral("600") : QStringLiteral("400"), C.hover, C.textMuted));
             btn->setFixedHeight(kItemH);
             QObject::connect(btn, &QPushButton::clicked, this, [this, text, onSelect]() {
                 hide();
@@ -1096,6 +1098,32 @@ public:
             " min-height: 20px; }"
             "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
         ).arg(C.border));
+    }
+
+    void openAt(QWidget* anchor, const QStringList& items, const QString& current,
+                const std::function<void(const QString&)>& onSelect, int width,
+                const QStringList& disabled = {}) {
+        constexpr int overshoot = 2;
+        constexpr int gap = 2;
+        auto* screen = QGuiApplication::screenAt(anchor->mapToGlobal(anchor->rect().center()));
+        if (!screen) screen = QGuiApplication::primaryScreen();
+        const QRect avail = screen ? screen->availableGeometry() : QRect();
+        const QPoint topLeft = anchor->mapToGlobal(QPoint(0, 0));
+        const int belowY = topLeft.y() + anchor->height() + gap;
+        const int spaceBelow = avail.isValid() ? avail.bottom() + 1 - belowY : 0;
+        const int spaceAbove = avail.isValid() ? topLeft.y() - gap - avail.top() : 0;
+        const int maxHeight = avail.isValid() ? std::max(120, std::max(spaceBelow, spaceAbove)) : 400;
+        setItems(items, current, onSelect, width + overshoot * 2, maxHeight, disabled);
+
+        int x = topLeft.x() - overshoot;
+        int y = belowY;
+        if (avail.isValid()) {
+            if (height() > spaceBelow && height() <= spaceAbove) y = topLeft.y() - gap - height();
+            y = std::clamp(y, avail.top(), std::max(avail.top(), avail.bottom() + 1 - height()));
+            x = std::clamp(x, avail.left(), std::max(avail.left(), avail.right() + 1 - this->width()));
+        }
+        move(x, y);
+        show();
     }
 
 protected:
@@ -1194,9 +1222,6 @@ public:
     void refreshTheme() { btn_->update(); }
 
 private:
-    static constexpr int kOvershoot = 2;
-    static constexpr int kGap = 2;
-    static constexpr int kMinPopupH = 120;
     int outerH_ = kControlH;
 
     void setCurrent(const QString& text, bool emitChange) {
@@ -1215,35 +1240,7 @@ private:
         if (!lazyLoaded_ && lazyLoader_) {
             addItems(lazyLoader_());
         }
-        QScreen* screen = QGuiApplication::screenAt(mapToGlobal(rect().center()));
-        if (!screen) screen = QGuiApplication::primaryScreen();
-        const QRect avail = screen ? screen->availableGeometry() : QRect();
-
-        const QPoint topLeft = mapToGlobal(QPoint(0, 0));
-        const int belowY = topLeft.y() + height() + kGap;
-        const int spaceBelow = avail.isValid() ? avail.bottom() + 1 - belowY : 0;
-        const int spaceAbove = avail.isValid() ? topLeft.y() - kGap - avail.top() : 0;
-        const int maxHeight =
-            avail.isValid() ? std::max(kMinPopupH, std::max(spaceBelow, spaceAbove)) : 400;
-
-        popup_->setItems(items_, current_, [this](const QString& t) { setCurrent(t, true); },
-                         width() + kOvershoot * 2, maxHeight);
-
-        // 默认贴着控件下方展开，不覆盖控件；下方放不下才整体翻到上方。
-        const int popupH = popup_->height();
-        int x = topLeft.x() - kOvershoot;
-        int y = belowY;
-        if (avail.isValid()) {
-            if (popupH > spaceBelow && popupH <= spaceAbove) {
-                y = topLeft.y() - kGap - popupH;
-            }
-            y = std::clamp(y, avail.top(),
-                           std::max(avail.top(), avail.bottom() + 1 - popupH));
-            x = std::clamp(x, avail.left(),
-                           std::max(avail.left(), avail.right() + 1 - popup_->width()));
-        }
-        popup_->move(x, y);
-        popup_->show();
+        popup_->openAt(this, items_, current_, [this](const QString& t) { setCurrent(t, true); }, width());
     }
 
     QStringList items_;

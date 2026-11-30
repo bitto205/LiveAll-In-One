@@ -69,6 +69,7 @@ func (h *hub) handleUICommand(c *Conn, env Envelope) {
 
 	case "quit.shutdown_all":
 		_ = c.Send(Envelope{"op": OpReady, "bye": true})
+		h.disarmCapture()
 		h.stopCapture()
 		QuitTray()
 		if h.shutdown != nil {
@@ -133,6 +134,11 @@ func (h *hub) queryRouteEnv(route string) map[string]any {
 }
 
 func (h *hub) runListenerAction(action string) (bool, string) {
+	h.captureMu.Lock()
+	defer h.captureMu.Unlock()
+	if h.wantCapture.Load() {
+		return false, "请先断开连接并退出直播伴侣，再安装或移除补丁"
+	}
 	switch action {
 	case "route4.patch":
 		return listener.PatchCompanion(h.root)

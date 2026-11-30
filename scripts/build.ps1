@@ -306,6 +306,11 @@ function Invoke-CmakeBuild([string]$OutDir, [string]$QtRoot) {
     # Forward slashes must match .vscode CMake Tools (shared build dir), or CMake wipes the cache.
     if ($gcc) { $cmakeArgs += "-DCMAKE_C_COMPILER=$($gcc.Source -replace '\\', '/')" }
     if ($gxx) { $cmakeArgs += "-DCMAKE_CXX_COMPILER=$($gxx.Source -replace '\\', '/')" }
+    # Override stale machine-specific paths left in the shared CMake Tools cache.
+    if ($gen -eq "Ninja") {
+        $ninja = Get-Command ninja.exe -ErrorAction Stop
+        $cmakeArgs += "-DCMAKE_MAKE_PROGRAM=$($ninja.Source -replace '\\', '/')"
+    }
     # CMake warnings go to stderr; under outer 2>&1 / *> with EAP=Stop they abort the script.
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"

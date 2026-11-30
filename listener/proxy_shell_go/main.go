@@ -162,11 +162,19 @@ func parseCAFiles(certPath, keyPath string) (*x509.Certificate, *rsa.PrivateKey,
 	}
 	var rsaKey *rsa.PrivateKey
 	if k, err8 := x509.ParsePKCS8PrivateKey(keyBlock.Bytes); err8 == nil {
-		rsaKey = k.(*rsa.PrivateKey)
+		var ok bool
+		rsaKey, ok = k.(*rsa.PrivateKey)
+		if !ok {
+			return nil, nil, fmt.Errorf("CA key is not RSA")
+		}
 	} else if k1, err1 := x509.ParsePKCS1PrivateKey(keyBlock.Bytes); err1 == nil {
 		rsaKey = k1
 	} else {
 		return nil, nil, fmt.Errorf("cannot parse CA key: %v", err8)
+	}
+	public, ok := cert.PublicKey.(*rsa.PublicKey)
+	if !ok || public.N.Cmp(rsaKey.N) != 0 || public.E != rsaKey.E {
+		return nil, nil, fmt.Errorf("CA certificate and key do not match")
 	}
 	return cert, rsaKey, nil
 }
@@ -225,6 +233,9 @@ func ensureCA() error {
 }
 
 func leafCert(hostname string) (*tls.Certificate, error) {
+	if caCert == nil || caKey == nil {
+		return nil, fmt.Errorf("CA unavailable")
+	}
 	if v, ok := leafMu.Load(hostname); ok {
 		return v.(*tls.Certificate), nil
 	}
@@ -372,17 +383,13 @@ func endWSRelay(ipc *ipcServer, host string) {
 	pushIPCControl(ipc, ctrlLiveOnAirFalse)
 }
 
-func (s *ipcServer) serve() {
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", ipcPort))
-	if err != nil {
-		logger.Printf("IPC listen failed on port %d: %v", ipcPort, err)
-		return
-	}
+func (s *ipcServer) serve(ln net.Listener) {
+	defer ln.Close()
 	logger.Printf("IPC listening on 127.0.0.1:%d", ipcPort)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			continue
+			return
 		}
 		go s.handshake(conn)
 	}
@@ -469,6 +476,9 @@ func (s *ipcServer) push(data []byte) {
 	binary.BigEndian.PutUint32(hdr[:], uint32(len(data)))
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
+	// A disconnected/stalled Core must not freeze the companion's WSS relay.
+	_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+	defer conn.SetWriteDeadline(time.Time{})
 	if _, err := conn.Write(hdr[:]); err != nil {
 		s.mu.Lock()
 		if s.conn == conn {
@@ -502,12 +512,20 @@ func readWSFrame(r io.Reader) (opcode byte, payload []byte, fin bool, err error)
 	switch plen {
 	case 126:
 		ext := make([]byte, 2)
-		io.ReadFull(r, ext)
+		if _, err = io.ReadFull(r, ext); err != nil {
+			return
+		}
 		plen = uint64(binary.BigEndian.Uint16(ext))
 	case 127:
 		ext := make([]byte, 8)
-		io.ReadFull(r, ext)
+		if _, err = io.ReadFull(r, ext); err != nil {
+			return
+		}
 		plen = binary.BigEndian.Uint64(ext)
+	}
+	if plen > 32<<20 {
+		err = fmt.Errorf("websocket frame too large: %d", plen)
+		return
 	}
 	var maskKey [4]byte
 	if masked {
@@ -588,6 +606,10 @@ func relayWS(clientR io.Reader, clientW io.Writer,
 				curOpcode = opcode
 				acc = append([]byte(nil), payload...)
 			} else { // continuation frame
+				if len(acc)+len(payload) > 32<<20 {
+					logger.Printf("fragmented WS message too large (host=%s)", host)
+					return
+				}
 				acc = append(acc, payload...)
 			}
 			if fin && curOpcode == 2 { // complete binary message from server
@@ -708,6 +730,11 @@ func rawTunnel(a, b net.Conn) {
 
 func handleConn(conn net.Conn, ipc *ipcServer) {
 	defer conn.Close()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logger.Printf("proxy connection failed: %v", recovered)
+		}
+	}()
 	conn.SetDeadline(time.Now().Add(30 * time.Second))
 
 	// Read CONNECT request byte-by-byte to avoid consuming data after headers
@@ -718,6 +745,9 @@ func handleConn(conn net.Conn, ipc *ipcServer) {
 			return
 		}
 		firstLine = append(firstLine, buf[0])
+		if len(firstLine) > 8192 {
+			return
+		}
 		if buf[0] == '\n' {
 			break
 		}
@@ -730,6 +760,12 @@ func handleConn(conn net.Conn, ipc *ipcServer) {
 		}
 		header = append(header, buf[0])
 		n := len(header)
+		if n > 65536 {
+			return
+		}
+		if string(header) == "\r\n" || string(header) == "\n" {
+			break
+		}
 		if n >= 4 && header[n-4] == '\r' && header[n-3] == '\n' &&
 			header[n-2] == '\r' && header[n-1] == '\n' {
 			break
@@ -768,6 +804,8 @@ func handleConn(conn net.Conn, ipc *ipcServer) {
 			return
 		}
 		clientTLS := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{*lc}})
+		conn.SetDeadline(time.Now().Add(15 * time.Second))
+		server.SetDeadline(time.Now().Add(15 * time.Second))
 		if err := clientTLS.Handshake(); err != nil {
 			return
 		}
@@ -778,6 +816,8 @@ func handleConn(conn net.Conn, ipc *ipcServer) {
 		}
 		defer clientTLS.Close()
 		defer serverTLS.Close()
+		conn.SetDeadline(time.Time{})
+		server.SetDeadline(time.Time{})
 		relayHTTP(clientTLS, serverTLS, host, ipc)
 	} else {
 		rawTunnel(conn, server)
@@ -830,11 +870,40 @@ func selfCheck() {
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
+// Claim both ports before CA/IPC initialization. A losing instance must never
+// accept IPC clients while another process owns the companion's proxy endpoint.
+func listenEndpoints(proxyAddr, ipcAddr string) (net.Listener, net.Listener, error) {
+	proxy, err := net.Listen("tcp", proxyAddr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("proxy listen: %w", err)
+	}
+	ipc, err := net.Listen("tcp", ipcAddr)
+	if err != nil {
+		proxy.Close()
+		return nil, nil, fmt.Errorf("IPC listen: %w", err)
+	}
+	return proxy, ipc, nil
+}
+
 func main() {
 	setupLogging()
+	if len(os.Args) == 2 && os.Args[1] == "--init-ca" {
+		if err := ensureCA(); err != nil {
+			logger.Printf("CA initialization failed: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
 	logger.Printf("proxy_shell (Go) starting — proxy=%d ipc=%d pid=%d ppid=%d",
 		proxyPort, ipcPort, os.Getpid(), os.Getppid())
-	selfCheck()
+	ln, ipcListener, err := listenEndpoints(fmt.Sprintf("127.0.0.1:%d", proxyPort),
+		fmt.Sprintf("127.0.0.1:%d", ipcPort))
+	if err != nil {
+		logger.Printf("Startup refused; endpoints already occupied: %v", err)
+		return
+	}
+	defer ln.Close()
+	defer ipcListener.Close()
 	go watchParent()
 
 	if err := ensureCA(); err != nil {
@@ -845,19 +914,13 @@ func main() {
 	}
 
 	ipc := &ipcServer{}
-	go ipc.serve()
-
-	ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", proxyPort))
-	if err != nil {
-		logger.Printf("Port %d already in use — existing instance running, exiting", proxyPort)
-		return
-	}
-	logger.Printf("Proxy listening on 0.0.0.0:%d", proxyPort)
+	go ipc.serve(ipcListener)
+	logger.Printf("Proxy listening on 127.0.0.1:%d", proxyPort)
 
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			continue
+			return
 		}
 		go handleConn(conn, ipc)
 	}

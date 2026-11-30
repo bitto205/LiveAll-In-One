@@ -9,6 +9,7 @@ static const QString kRulesHudPosKey = QStringLiteral("leaf_rules_hud_pos_v1");
 static const QString kStatsHudPosKey = QStringLiteral("leaf_stats_hud_pos_v1");
 static const QString kMaxPercentKey = QStringLiteral("leaf_max_percent");
 static const QString kLeafScaleKey = QStringLiteral("leaf_scale_percent");
+static const QString kLeafCaptureEconomyKey = QStringLiteral("leaf_capture_economy");
 static const QString kTrashScaleKey = QStringLiteral("leaf_trash_scale_percent");
 static const QString kViewportSizeKey = QStringLiteral("leaf_last_viewport_size");
 static const QString kFaceShieldEnabledKey = QStringLiteral("leaf_face_shield_enabled");
@@ -1491,6 +1492,11 @@ public:
     bool faceShieldEnabled() const { return faceShieldEnabled_; }
     bool faceShieldEditing() const { return faceShieldEditing_; }
 
+    void setCaptureEconomy(bool on) {
+        captureEconomy_ = on;
+        update();
+    }
+
     void setFaceShieldEnabled(bool on) {
         if (faceShieldEnabled_ == on) return;
         faceShieldEnabled_ = on;
@@ -1796,6 +1802,7 @@ protected:
     }
 
     void paintEvent(QPaintEvent*) override {
+        capturePaintClock_.restart();
         QElapsedTimer paintClock;
         paintClock.start();
         QPainter p(this);
@@ -2483,9 +2490,7 @@ private:
     void drawFaceShieldEdit(QPainter& p) const {
         if (!faceShieldReady_) return;
         const QRectF r = shieldHitRect();
-        QPen pen(QColor(255, 255, 255, 220), 1.5, Qt::DashLine);
-        pen.setCosmetic(true);
-        p.setPen(pen);
+        p.setPen(RippleOverlayRoot::overlayEditOutline());
         p.setBrush(QColor(255, 255, 255, 28));
         p.drawRect(r);
         // 尖顶示意（浅虚线）
@@ -3386,7 +3391,17 @@ private:
             leaves_.removeLast();
         }
 
-        if (dirty) update();
+        if (dirty) {
+            if (!captureEconomy_ || !capturePaintClock_.isValid() || capturePaintClock_.elapsed() >= 33) {
+                update();
+            } else if (!captureUpdatePending_) {
+                captureUpdatePending_ = true;
+                QTimer::singleShot(int(33 - capturePaintClock_.elapsed()), this, [this]() {
+                    captureUpdatePending_ = false;
+                    update();
+                });
+            }
+        }
         if (statsDirty) emitStats();
         lastTickUs_ = tickClock.nsecsElapsed() / 1000;
     }
@@ -3412,6 +3427,9 @@ private:
     bool threadBoosted_ = false;
     qint64 lastTickUs_ = 0;
     qint64 lastPaintUs_ = 0;
+    bool captureEconomy_ = configValue(kLeafCaptureEconomyKey, false).toBool();
+    bool captureUpdatePending_ = false;
+    QElapsedTimer capturePaintClock_;
     QVector<LeafBody> leaves_;
     QHash<qint64, QVector<int>> gridBuckets_;
     QVector<int> gridActive_;
@@ -3821,6 +3839,7 @@ private:
 class LeafRoot final : public RippleOverlayRoot {
 public:
     explicit LeafRoot(QMainWindow* win) : RippleOverlayRoot(win) {
+        clipContentToInnerFrame();
         content()->setAttribute(Qt::WA_TransparentForMouseEvents, false);
         canvas_ = new LeafCanvas(content());
         hudBounds_ = new LeafHudBounds(content());
@@ -3876,6 +3895,7 @@ public:
         lay->setSpacing(0);
 
         editBtn_ = new FaceShieldEditButton(extraBox_);
+        editBtn_->setAccessibleName(QStringLiteral("编辑护脸碰撞箱"));
         lay->addWidget(editBtn_);
         shieldSwitch_ = new FaceShieldSwitch(extraBox_);
         lay->addWidget(shieldSwitch_);
@@ -3982,7 +4002,7 @@ protected:
     void layoutExtraChrome(const QRect& leftGeo) override {
         if (!extraBox_) return;
         extraBox_->setFixedSize(extraChromeWidth(), leftGeo.height());
-        extraBox_->setGeometry(leftGeo.right(), leftGeo.y(),
+        extraBox_->setGeometry(leftGeo.right() + 1, leftGeo.y(),
                                extraChromeWidth(), leftGeo.height());
         extraBox_->raise();
     }
@@ -3997,6 +4017,24 @@ protected:
             if (vis) extraBox_->raise();
         }
     }
+
+public:
+    void attachComponentChrome(RippleOverlayRoot* owner) override {
+        if (canvas_ && canvas_->faceShieldEditing()) editBtn_->setChecked(false);
+        chromeOwner_ = owner;
+        extraBox_->setParent(owner ? owner : this);
+        extraBox_->hide();
+    }
+    int componentChromeWidth() const override { return extraChromeWidth(); }
+    void layoutComponentChrome(const QRect& rect) override { layoutExtraChrome(rect); }
+    void showComponentChrome(bool visible) override { setExtraChromeVisible(visible); }
+    void syncComponentChrome(bool shown, bool locked, bool transitioning) override {
+        onChromeVisualSync(shown, locked, transitioning);
+    }
+    void accentComponentChrome(qreal progress) override { onChromeAccentProgress(progress); }
+    bool componentChromeContains(const QPoint& local) const override { return extraChromeContains(local); }
+
+protected:
 
     void onChromeAccentProgress(qreal progress) override {
         if (editBtn_) editBtn_->setAccentProgress(progress);
@@ -4100,7 +4138,7 @@ private:
             // 编辑中可点退出；否则仅边框展开且未锁定时可进。
             editBtn_->setInteractionEnabled(editing || canEnterFaceShieldEdit());
         }
-        setFrameLockInteractionEnabled(!editing);
+        (chromeOwner_ ? chromeOwner_ : this)->setFrameLockInteractionEnabled(!editing);
     }
 
     void setFaceShieldEditMode(bool on) {
@@ -4119,13 +4157,9 @@ private:
             }
         }
         // 编辑态出现划钮后重排热区宽度。
-        if (width() > 0) {
-            const QRect leftGeo(kShadowW, kShadowW, kCircleOff + kBtnW * 3, kTopbarH - kShadowW);
-            layoutExtraChrome(leftGeo);
-            update(QRect(leftGeo.right(), leftGeo.y(), kBtnW + FaceShieldSwitch::kSwitchW + 8,
-                         leftGeo.height()).adjusted(-1, -1, 1, 1));
-        }
-        if (auto* win = dynamic_cast<RippleOverlayWindow*>(hostWindow())) {
+        auto* chrome = chromeOwner_ ? chromeOwner_ : this;
+        chrome->relayoutChrome();
+        if (auto* win = dynamic_cast<RippleOverlayWindow*>(chrome->hostWindow())) {
             win->setFrameForced(on);
         } else {
             setFrameForced(on);
@@ -4145,6 +4179,7 @@ private:
     }
 
     LeafCanvas* canvas_ = nullptr;
+    RippleOverlayRoot* chromeOwner_ = nullptr;
     LeafHudBounds* hudBounds_ = nullptr;
     LeafRulesStrip* rulesStrip_ = nullptr;
     LeafStatsHud* statsHud_ = nullptr;
@@ -4553,6 +4588,8 @@ private:
         openBtn_ = new liveaio::util::ChromeButton(QStringLiteral("打开悬浮窗"), card,
                                                    liveaio::util::kControlH);
         QObject::connect(openBtn_, &QPushButton::clicked, this, [this]() { toggleOverlay(); });
+        OverlayHostService::instance().watchScreenOwnership(OverlayToolId::Leaf, this,
+            [this]() { refreshOpenBtn(); });
         row->addWidget(cardTitle, 0, Qt::AlignVCenter);
         row->addStretch();
         row->addWidget(spawnBtn_);
@@ -4594,6 +4631,29 @@ private:
         skinCombo_->setOnChange([this](const QString& name) { onSkinChanged(name); });
         themeRow->addWidget(skinCombo_);
         themeLay->addLayout(themeRow);
+        auto* captureRow = new QHBoxLayout;
+        captureRow->addWidget(new QLabel(QStringLiteral("连线低刷新模式"), themeCard));
+        captureRow->addStretch();
+        const bool captureOn = configValue(kLeafCaptureEconomyKey, false).toBool();
+        auto* captureBtn = new liveaio::util::ChromeButton(
+            captureOn ? QStringLiteral("已开启") : QStringLiteral("已关闭"), themeCard,
+            liveaio::util::kControlHSmall,
+            captureOn ? liveaio::util::ControlVariant::Accent : liveaio::util::ControlVariant::Neutral);
+        captureBtn->setPadX(14);
+        QObject::connect(captureBtn, &QPushButton::clicked, this, [this, captureBtn]() {
+            const bool on = !configValue(kLeafCaptureEconomyKey, false).toBool();
+            writeConfigValue(kLeafCaptureEconomyKey, on);
+            captureBtn->setText(on ? QStringLiteral("已开启") : QStringLiteral("已关闭"));
+            captureBtn->setVariant(on ? liveaio::util::ControlVariant::Accent
+                                      : liveaio::util::ControlVariant::Neutral);
+            if (runtime_ && runtime_->canvas()) runtime_->canvas()->setCaptureEconomy(on);
+        });
+        captureRow->addWidget(captureBtn);
+        themeLay->addLayout(captureRow);
+        auto* captureTip = new QLabel(QStringLiteral("降低叶子动画的绘制频率，可用于连线画质对比；画面会略不流畅。"), themeCard);
+        captureTip->setObjectName(QStringLiteral("ToolTip"));
+        captureTip->setWordWrap(true);
+        themeLay->addWidget(captureTip);
         lay->addWidget(themeCard);
 
         auto* settingsCard = new QFrame(page);
@@ -4898,6 +4958,7 @@ private:
 
     void toggleOverlay() {
         if (!runtime_) return;
+        if (!OverlayHostService::instance().screenOwner(OverlayToolId::Leaf).isEmpty()) return;
         if (!OverlayHostService::instance().isToolActive(OverlayToolId::Leaf)) {
             publishToolDemand(QStringLiteral("leaf"), true);
         }
@@ -4914,8 +4975,10 @@ private:
     }
 
     void refreshOpenBtn() {
+        const bool owned = !OverlayHostService::instance().screenOwner(OverlayToolId::Leaf).isEmpty();
+        openBtn_->setEnabled(!owned);
         const bool open = runtime_ && runtime_->isOverlayActive();
-        openBtn_->setText(open ? QStringLiteral("关闭悬浮窗") : QStringLiteral("打开悬浮窗"));
+        openBtn_->setText(owned ? QStringLiteral("大屏中") : open ? QStringLiteral("关闭悬浮窗") : QStringLiteral("打开悬浮窗"));
         if (simWidget_) simWidget_->setPushEnabled(open);
         openBtn_->setVariant(open ? liveaio::util::ControlVariant::Danger
                                   : liveaio::util::ControlVariant::Outlined);

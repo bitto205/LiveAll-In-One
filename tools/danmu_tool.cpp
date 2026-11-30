@@ -2,7 +2,104 @@
 // DanmuToolWindow：448×520 控制面板，5 个顶部标签页。
 // DanmuOverlayWindow：透明悬浮弹幕窗，顶栏/三侧边框以左上圆圈为圆心做波纹展开。
 
+#include <sapi.h>
+
 namespace liveaio::tools {
+
+// Consume only Core's accepted danmu.show events; keep speech on the UI COM apartment.
+class DanmuSpeech final : public QObject {
+public:
+    explicit DanmuSpeech(QObject* parent) : QObject(parent) {
+        timer_.setInterval(100);
+        QObject::connect(&timer_, &QTimer::timeout, this, [this]() { advance(); });
+    }
+
+    ~DanmuSpeech() override {
+        stop();
+        if (voice_) voice_->Release();
+        if (uninitialize_) CoUninitialize();
+    }
+
+    void enqueue(const QString& kind, const QString& text) {
+        if (text.trimmed().isEmpty()) return;
+        if (!initialized_) {
+            initialized_ = true;
+            const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            uninitialize_ = SUCCEEDED(hr);
+            if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return;
+            const HRESULT created = CoCreateInstance(CLSID_SpVoice, nullptr, CLSCTX_INPROC_SERVER,
+                                                      IID_ISpVoice, reinterpret_cast<void**>(&voice_));
+            if (FAILED(created)) {
+                qWarning() << "Windows speech voice unavailable:" << Qt::hex << created;
+                return;
+            }
+        }
+        if (!voice_) return;
+        if (pending_.size() >= 20) pending_.removeFirst();
+        pending_.append({kind, text.left(500)});
+        timer_.start();
+        advance();
+    }
+
+    void stop() {
+        timer_.stop();
+        pending_.clear();
+        currentKind_.clear();
+        if (voice_) voice_->Speak(nullptr, SPF_ASYNC | SPF_PURGEBEFORESPEAK, nullptr);
+    }
+
+private:
+    void advance() {
+        if (!voice_) return;
+        if (!currentKind_.isEmpty()
+            && !configValue(QStringLiteral("danmu_%1_speech_on").arg(currentKind_), false).toBool()) {
+            voice_->Speak(nullptr, SPF_ASYNC | SPF_PURGEBEFORESPEAK, nullptr);
+            currentKind_.clear();
+        }
+        const HRESULT done = voice_->WaitUntilDone(0);
+        if (done == S_FALSE) return;
+        if (FAILED(done)) { stop(); return; }
+        currentKind_.clear();
+        while (!pending_.isEmpty()) {
+            const auto next = pending_.takeFirst();
+            if (!configValue(QStringLiteral("danmu_%1_speech_on").arg(next.first), false).toBool()) continue;
+            const std::wstring spoken = next.second.toStdWString();
+            if (SUCCEEDED(voice_->Speak(spoken.c_str(), SPF_ASYNC | SPF_IS_NOT_XML, nullptr))) {
+                currentKind_ = next.first;
+                return;
+            }
+        }
+        timer_.stop();
+    }
+
+    ISpVoice* voice_ = nullptr;
+    bool initialized_ = false;
+    bool uninitialize_ = false;
+    QTimer timer_;
+    QList<QPair<QString, QString>> pending_;
+    QString currentKind_;
+};
+
+static QString danmuSpeechText(const QJsonObject& packet, const QString& suffix) {
+    const QString kind = packet.value(QStringLiteral("kind")).toString();
+    const QString user = packet.value(QStringLiteral("user")).toString();
+    const int count = qMax(1, packet.value(QStringLiteral("count")).toInt(1));
+    QString text;
+    if (kind == QLatin1String("chat")) {
+        text = user + QStringLiteral("说：") + packet.value(QStringLiteral("text")).toString();
+    } else if (kind == QLatin1String("like")) {
+        text = user + QStringLiteral("点了%1个赞").arg(count);
+    } else if (kind == QLatin1String("gift")) {
+        const QString gift = packet.value(QStringLiteral("gift")).toString();
+        if (gift.isEmpty()) return {};
+        text = user + QStringLiteral("送出了%1个%2").arg(count).arg(gift);
+    } else if (kind == QLatin1String("follow")) {
+        text = user + QStringLiteral("关注了");
+    } else {
+        return {}; // Membership / guardian notices are never spoken.
+    }
+    return text + suffix;
+}
 
 static constexpr int kDanmuFadeInMs = 300;
 static constexpr int kDanmuStayMs = 3000;
@@ -529,19 +626,48 @@ protected:
     QTimer* chromeAnimTimer_ = nullptr;
 };
 
-// 弹幕内容区：气泡随机落点，无额外绘制。
 class DanmuRoot final : public RippleOverlayRoot {
 public:
     DanmuRoot(QMainWindow* win, std::function<void()> onResume)
         : RippleOverlayRoot(win), onResume_(std::move(onResume)) {}
 
+    void dismissResizeHint() {
+        resizeHintDismissed_ = true;
+        if (!resizeHint_) return;
+        resizeHint_->hide();
+        resizeHint_->deleteLater();
+        resizeHint_ = nullptr;
+    }
+
 protected:
+    void onContentGeometryChanged() override {
+        if (!isEmbedded() || resizeHintDismissed_) return;
+        if (!resizeHint_) {
+            resizeHint_ = new QLabel(QStringLiteral("双击编辑弹幕机大小"), content());
+            resizeHint_->setObjectName(QStringLiteral("DanmuResizeHint"));
+            resizeHint_->setAttribute(Qt::WA_TransparentForMouseEvents);
+            resizeHint_->setAlignment(Qt::AlignCenter);
+            resizeHint_->setWordWrap(true);
+            resizeHint_->setStyleSheet(QStringLiteral(
+                "QLabel#DanmuResizeHint { color: #fff; background-color: rgba(24, 24, 24, 224);"
+                " border-radius: 6px; padding: 6px 10px; }"));
+            resizeHint_->show();
+        }
+        const auto area = content()->size();
+        const int width = qMin(area.width(), resizeHint_->sizeHint().width());
+        const int height = qMin(area.height(), resizeHint_->heightForWidth(width));
+        resizeHint_->setGeometry((area.width() - width) / 2, (area.height() - height) / 3,
+                                 width, height);
+    }
+
     void onResizeResume() override {
         if (onResume_) onResume_();
     }
 
 private:
     std::function<void()> onResume_;
+    QLabel* resizeHint_ = nullptr;
+    bool resizeHintDismissed_ = false;
 };
 
 class DanmuOverlayController final : public QObject {
@@ -613,6 +739,7 @@ public:
         }
         auto* bubble = acquireBubble(kind, user, text, gift);
         if (!bubble) return;
+        root_->dismissResizeHint();
         placeBubble(bubble);
     }
 
@@ -753,7 +880,7 @@ private:
 class DanmuToolRuntime final : public ToolRuntimeBase {
 public:
     explicit DanmuToolRuntime(QObject* parent, std::function<void()> tryRelease)
-        : ToolRuntimeBase(parent), tryRelease_(std::move(tryRelease)) {}
+        : ToolRuntimeBase(parent), speech_(this), tryRelease_(std::move(tryRelease)) {}
 
     QString toolId() const override { return QStringLiteral("danmu"); }
 
@@ -777,11 +904,15 @@ public:
         const QString suffix =
             configValue(QStringLiteral("danmu_%1_suffix").arg(kind), QString()).toString();
         overlayCtrl_->addMessage(kind, user, text + suffix, gift);
+        if (configValue(QStringLiteral("danmu_%1_speech_on").arg(kind), false).toBool()) {
+            speech_.enqueue(kind, danmuSpeechText(packet, suffix));
+        }
     }
 
     void toggleOverlay(std::function<void()> onClosed) {
         auto& host = OverlayHostService::instance();
         if (host.isToolActive(OverlayToolId::Danmu)) {
+            speech_.stop();
             host.teardown(OverlayToolId::Danmu);
             return;
         }
@@ -790,6 +921,7 @@ public:
         pushSavedDanmuSettings();
         if (!overlayCtrl_) overlayCtrl_ = new DanmuOverlayController(this);
         overlayCtrl_->show([this, onClosed]() {
+            speech_.stop();
             if (onClosed) onClosed();
             if (tryRelease_) tryRelease_();
         });
@@ -800,6 +932,7 @@ public:
     }
 
 private:
+    DanmuSpeech speech_;
     DanmuOverlayController* overlayCtrl_ = nullptr;
     std::function<void()> tryRelease_;
 };
@@ -825,6 +958,11 @@ public:
             {QStringLiteral("follow"), QStringLiteral("danmu_follow_on")},
             {QStringLiteral("like"), QStringLiteral("danmu_like_on")},
         };
+        for (const QString& kind : {QStringLiteral("chat"), QStringLiteral("gift"),
+                                    QStringLiteral("follow"), QStringLiteral("like")}) {
+            switchKeys_.insert(kind + QStringLiteral("_speech"),
+                               QStringLiteral("danmu_%1_speech_on").arg(kind));
+        }
 
         build();
         refreshTheme();
@@ -966,7 +1104,7 @@ private:
         auto* btn = new liveaio::util::ChromeButton(QString(), nullptr,
                                                     liveaio::util::kControlHSmall);
         btn->setPadX(14);
-        btn->setText(configValue(switchKeys_.value(key), true).toBool()
+        btn->setText(configValue(switchKeys_.value(key), !key.endsWith(QLatin1String("_speech"))).toBool()
                          ? QStringLiteral("已开启") : QStringLiteral("已关闭"));
         QObject::connect(btn, &QPushButton::clicked, this, [this, key]() { toggleSwitch(key); });
         switchBtns_.insert(key, btn);
@@ -977,6 +1115,9 @@ private:
     }
 
     void addSuffixRow(QVBoxLayout* cardLay, const QString& key) {
+        addToggleRow(cardLay, key + QStringLiteral("_speech"), QStringLiteral("语音朗读"),
+                     QStringLiteral("使用系统语音，按当前过滤和后缀设置朗读"));
+        cardLay->addWidget(makeSeparator());
         auto* row = new QHBoxLayout;
         auto* lbl = new QLabel(QStringLiteral("弹幕后缀"));
         auto* edit = new QLineEdit;
@@ -1028,6 +1169,8 @@ private:
         openBtn_ = new liveaio::util::ChromeButton(
             QStringLiteral("打开弹幕窗"), nullptr, liveaio::util::kControlH);
         QObject::connect(openBtn_, &QPushButton::clicked, this, [this]() { toggleOverlay(); });
+        OverlayHostService::instance().watchScreenOwnership(OverlayToolId::Danmu, this,
+            [this]() { refreshOpenBtn(); });
         row->addWidget(openBtn_);
         cl->addLayout(row);
 
@@ -1187,7 +1330,8 @@ private:
         for (auto it = switchBtns_.constBegin(); it != switchBtns_.constEnd(); ++it) {
             bool on;
             if (syncFromConfig) {
-                on = configValue(switchKeys_.value(it.key()), true).toBool();
+                on = configValue(switchKeys_.value(it.key()),
+                                 !it.key().endsWith(QLatin1String("_speech"))).toBool();
                 it.value()->setText(on ? QStringLiteral("已开启") : QStringLiteral("已关闭"));
             } else {
                 on = it.value()->text() == QStringLiteral("已开启");
@@ -1220,6 +1364,10 @@ private:
         const bool on = switchBtns_.value(kind)
             && switchBtns_.value(kind)->text() == QStringLiteral("已开启");
         writeConfigValue(switchKeys_.value(kind), on);
+        if (auto* speechBtn = switchBtns_.value(kind + QStringLiteral("_speech"))) {
+            writeConfigValue(QStringLiteral("danmu_%1_speech_on").arg(kind),
+                             speechBtn->text() == QStringLiteral("已开启"));
+        }
         if (auto* edit = suffixEdits_.value(kind)) {
             writeConfigValue(QStringLiteral("danmu_%1_suffix").arg(kind), edit->text());
         }
@@ -1252,6 +1400,7 @@ private:
 
     void toggleOverlay() {
         if (!runtime_) return;
+        if (!OverlayHostService::instance().screenOwner(OverlayToolId::Danmu).isEmpty()) return;
         if (!OverlayHostService::instance().isToolActive(OverlayToolId::Danmu)) {
             publishToolDemand(QStringLiteral("danmu"), true);
         }
@@ -1261,8 +1410,10 @@ private:
 
     void refreshOpenBtn() {
         if (!openBtn_) return;
+        const bool owned = !OverlayHostService::instance().screenOwner(OverlayToolId::Danmu).isEmpty();
+        openBtn_->setEnabled(!owned);
         const bool open = OverlayHostService::instance().isToolActive(OverlayToolId::Danmu);
-        openBtn_->setText(open ? QStringLiteral("关闭弹幕窗") : QStringLiteral("打开弹幕窗"));
+        openBtn_->setText(owned ? QStringLiteral("大屏中") : open ? QStringLiteral("关闭弹幕窗") : QStringLiteral("打开弹幕窗"));
         openBtn_->setVariant(open ? liveaio::util::ControlVariant::Danger
                                   : liveaio::util::ControlVariant::Outlined);
         openBtn_->update();

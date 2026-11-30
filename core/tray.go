@@ -66,6 +66,7 @@ const (
 	idLeafLock       = 1303
 
 	tpmRightButton = 0x0002
+	tpmReturnCmd   = 0x0100
 	mfGray         = 0x0001
 	mfPopup        = 0x0010
 	mfSeparator    = 0x0800
@@ -265,6 +266,12 @@ func appendOverlaySubmenu(parent uintptr, title, tool string, toggleID, frameID,
 		return
 	}
 	state := currentOverlayState(tool)
+	if state&16 != 0 {
+		label, _ := windows.UTF16PtrFromString(title + "（大屏中）")
+		procDestroyMenu.Call(sub)
+		procAppendMenu.Call(parent, mfGray, toggleID, uintptr(unsafe.Pointer(label)))
+		return
+	}
 	open := state&1 != 0
 	frameShown := state&2 != 0
 	locked := state&4 != 0
@@ -302,6 +309,53 @@ func appendOverlaySubmenu(parent uintptr, title, tool string, toggleID, frameID,
 	procAppendMenu.Call(parent, mfPopup, sub, uintptr(unsafe.Pointer(label)))
 }
 
+func appendBigScreenMenus(menu uintptr) map[uintptr]string {
+	cfgMu.Lock()
+	root := cfg.Root
+	cfgMu.Unlock()
+	definitions, _, err := NewConfigStore(root).Get("overlay_big_screens")
+	if err != nil {
+		return nil
+	}
+	rows, _ := definitions.([]any)
+	commands := make(map[uintptr]string)
+	for _, row := range rows {
+		entry, _ := row.(map[string]any)
+		id, _ := entry["id"].(string)
+		name, _ := entry["name"].(string)
+		title, err := windows.UTF16PtrFromString(name)
+		if id == "" || name == "" || err != nil || len(commands) >= 30000 {
+			continue
+		}
+		key := "screen:" + id
+		opened := currentOverlayState(key)&1 != 0
+		flags := uintptr(0)
+		action := "打开"
+		if opened {
+			action = "关闭"
+		} else if layers, ok := entry["layers"].([]any); ok {
+			for _, layer := range layers {
+				component, _ := layer.(map[string]any)
+				tool, _ := component["tool"].(string)
+				if currentOverlayState(tool)&17 != 0 {
+					flags = mfGray
+					break
+				}
+			}
+		}
+		sub, _, _ := procCreatePopup.Call()
+		if sub == 0 {
+			continue
+		}
+		command := uintptr(2000 + len(commands))
+		label, _ := windows.UTF16PtrFromString(action)
+		procAppendMenu.Call(sub, flags, command, uintptr(unsafe.Pointer(label)))
+		procAppendMenu.Call(menu, mfPopup, sub, uintptr(unsafe.Pointer(title)))
+		commands[command] = key
+	}
+	return commands
+}
+
 func showMenu(h windows.Handle) {
 	menu, _, _ := procCreatePopup.Call()
 	if menu == 0 {
@@ -314,6 +368,7 @@ func showMenu(h windows.Handle) {
 		idOvertimeToggle, idOvertimeFrame, idOvertimeLock)
 	appendOverlaySubmenu(menu, "捡叶子", "leaf",
 		idLeafToggle, idLeafFrame, idLeafLock)
+	screenCommands := appendBigScreenMenus(menu)
 	procAppendMenu.Call(menu, mfSeparator, 0, 0)
 	show, _ := windows.UTF16PtrFromString("打开界面")
 	quit, _ := windows.UTF16PtrFromString("退出")
@@ -323,7 +378,12 @@ func showMenu(h windows.Handle) {
 	var pt point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 	procSetForeground.Call(uintptr(h))
-	procTrackPopup.Call(menu, tpmRightButton, uintptr(pt.X), uintptr(pt.Y), 0, uintptr(h), 0)
+	command, _, _ := procTrackPopup.Call(menu, tpmRightButton|tpmReturnCmd, uintptr(pt.X), uintptr(pt.Y), 0, uintptr(h), 0)
+	if key := screenCommands[command]; key != "" {
+		runOverlayCommand(key, "toggle")
+	} else if command != 0 {
+		procPostMessage.Call(uintptr(h), wmCommand, command, 0)
+	}
 }
 
 func addIcon(h windows.Handle, tip string, icon windows.Handle) error {

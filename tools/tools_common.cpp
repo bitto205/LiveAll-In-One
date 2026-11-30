@@ -38,6 +38,8 @@
 #include <QStackedWidget>
 #include <QTcpSocket>
 #include <QTimer>
+#include <QScopedValueRollback>
+#include "big_screen_layout.h"
 #include <QElapsedTimer>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -441,6 +443,7 @@ public:
         leftLay->setAlignment(Qt::AlignVCenter);
 
         frame_ = new FrameBoxButton(leftBox_);
+        frame_->setAccessibleName(QStringLiteral("显示或隐藏边框"));
         QObject::connect(frame_, &QPushButton::clicked, this, [this]() {
             if (!frame_->interactionEnabled()) return;
             if (onFrameClicked_) onFrameClicked_();
@@ -448,6 +451,7 @@ public:
         leftLay->addWidget(frame_);
 
         lock_ = new LockBoxButton(leftBox_);
+        lock_->setAccessibleName(QStringLiteral("锁定或解锁"));
         QObject::connect(lock_, &QPushButton::clicked, this, [this]() {
             if (!lock_->interactionEnabled()) return;
             if (onLockClicked_) onLockClicked_();
@@ -455,10 +459,18 @@ public:
         leftLay->addWidget(lock_);
 
         pin_ = new PinBoxButton(leftBox_);
+        pin_->setAccessibleName(QStringLiteral("切换置顶"));
         QObject::connect(pin_, &QPushButton::clicked, this, [this]() {
             if (onPinClicked_) onPinClicked_();
         });
         leftLay->addWidget(pin_);
+
+        merge_ = new MergeBoxButton(leftBox_);
+        merge_->hide();
+        leftLay->addWidget(merge_);
+        QObject::connect(merge_, &QPushButton::clicked, this, [this]() {
+            if (onMergeClicked_) onMergeClicked_();
+        });
 
         // 点左侧 chrome 钮时也要把本窗抬到置顶层最前（多悬浮窗叠放）。
         auto bringHost = [this]() { bringHostForward(); };
@@ -473,6 +485,17 @@ public:
             if (transitioning_) return;
             if (!pointerNearControls()) hideControlsNow();
         });
+
+        // A layered window does not receive mouse moves over fully transparent
+        // pixels. Track the global pointer while the collapsed controls are in use.
+        proximityTimer_ = new QTimer(this);
+        proximityTimer_->setInterval(100);
+        QObject::connect(proximityTimer_, &QTimer::timeout, this, [this]() {
+            if (!win_ || !win_->isVisible() || win_->isMinimized()
+                || borderShown_ || frameForced_ || transitioning_) return;
+            updateProximity(mapFromGlobal(QCursor::pos()));
+        });
+        proximityTimer_->start();
 
         content_ = new QWidget(this);
         content_->setAttribute(Qt::WA_TranslucentBackground);
@@ -490,6 +513,57 @@ public:
     void setOnFrameClicked(std::function<void()> cb) { onFrameClicked_ = std::move(cb); }
     void setOnLockClicked(std::function<void()> cb) { onLockClicked_ = std::move(cb); }
     void setOnPinClicked(std::function<void()> cb) { onPinClicked_ = std::move(cb); }
+    void setOnMergeClicked(std::function<void()> cb) {
+        onMergeClicked_ = std::move(cb);
+        resizeChrome();
+        refreshControlVisibility();
+    }
+    void setMergeSelected(bool selected, std::function<void()> finished = {}) {
+        merge_->setSelected(selected, std::move(finished));
+    }
+    void relayoutChrome() { resizeChrome(); }
+    void setDemoStrip() {
+        demoStrip_ = true;
+        setFixedHeight(kTopbarH);
+    }
+    QList<QPushButton*> demoControls() const { return {frame_, lock_, pin_, merge_}; }
+    bool isEmbedded() const { return embedded_; }
+    virtual qreal componentAspect() const { return 0.0; }
+    virtual QSize componentMinimumSize() const {
+        const auto margins = clipToInnerFrame_ ? innerFrameMargins() : QMargins(0, kTopbarH, 0, 0);
+        return QSize(qMax(1, win_->minimumWidth() - margins.left() - margins.right()),
+                     qMax(1, win_->minimumHeight() - margins.top() - margins.bottom()));
+    }
+    virtual void attachComponentChrome(RippleOverlayRoot*) {}
+    virtual int componentChromeWidth() const { return 0; }
+    virtual void layoutComponentChrome(const QRect&) {}
+    virtual void showComponentChrome(bool) {}
+    virtual void syncComponentChrome(bool, bool, bool) {}
+    virtual void accentComponentChrome(qreal) {}
+    virtual bool componentChromeContains(const QPoint&) const { return false; }
+    static QMargins innerFrameMargins() {
+        const int edge = kShadowW + kBorderW;
+        return QMargins(edge, kTopbarH, edge, edge);
+    }
+
+    void clipContentToInnerFrame() {
+        clipToInnerFrame_ = true;
+        syncContentGeometry();
+    }
+
+    // Reparent the existing tool root as a component. Its controller and
+    // content survive the move, while all window-level controls belong to
+    // the enclosing screen.
+    void setEmbedded(bool embedded) {
+        if (embedded_ == embedded) return;
+        embedded_ = embedded;
+        hideTimer_->stop();
+        hoverAction_ = BorderAction::None;
+        syncContentGeometry();
+        refreshControlVisibility();
+        onContentGeometryChanged();
+        update();
+    }
     void setOnMinimize(std::function<void()> cb) { onMinimize_ = std::move(cb); }
     void setOnClose(std::function<void()> cb) { onClose_ = std::move(cb); }
 
@@ -538,6 +612,7 @@ public:
     void setFrameLockInteractionEnabled(bool on) {
         if (frame_) frame_->setInteractionEnabled(on);
         if (lock_) lock_->setInteractionEnabled(on);
+        if (merge_) merge_->setEnabled(on);
     }
 
     bool resizeFrozen() const { return freeze_->frozen(); }
@@ -551,6 +626,7 @@ public:
         if (auto* grab = QWidget::mouseGrabber()) {
             if (grab == this || isAncestorOf(grab) || grab == win_) return true;
         }
+        if (embedded_) return content_->rect().contains(local) && contentWantsMouse(local);
         if (leftBox_ && leftBox_->isVisible() && leftBox_->geometry().contains(local)) {
             return true;
         }
@@ -570,8 +646,14 @@ public:
     }
 
     void syncHoverCursor(const QPoint& local) {
+        if (embedded_) return;
         updateProximity(local);
         updateBorderActionHover(local);
+        Qt::CursorShape contentCursor;
+        if (contentControlAt(local, &contentCursor)) {
+            applyCursor(contentCursor, local, false);
+            return;
+        }
         // 左上三钮优先于边框缩放热区（二者在左侧重叠）。
         if (chromeHandAt(local)) {
             applyCursor(Qt::PointingHandCursor, local);
@@ -605,7 +687,7 @@ public:
 
     // 半透明窗默认按 framebuffer alpha 做命中；chrome 热区即使像素几乎透明也要吃鼠标。
     bool chromeSolidHitAt(const QPoint& local) const {
-        return chromeHandAt(local);
+        return chromeHandAt(local) || contentControlAt(local, nullptr);
     }
 
     qreal maxRadius() const {
@@ -615,6 +697,8 @@ public:
                         std::max(std::hypot(cx, height() - cy),
                                  std::hypot(width() - cx, height() - cy)));
     }
+
+    QPoint rippleOrigin() const { return QPoint(qRound(centerX()), qRound(centerY())); }
 
     void setRadius(qreal r) {
         r_ = r;
@@ -626,6 +710,7 @@ public:
         }
         lock_->setAccentProgress(progress);
         pin_->setAccentProgress(progress);
+        merge_->setAccent(progress);
         onChromeAccentProgress(progress);
         updateLeftBoxMask();
         update();
@@ -659,6 +744,7 @@ protected:
     // 子类（捡叶子）在三钮右侧挂额外 chrome。
     virtual int extraChromeWidth() const { return 0; }
     virtual void layoutExtraChrome(const QRect& /*leftGeo*/) {}
+    virtual bool contentControlAt(const QPoint&, Qt::CursorShape*) const { return false; }
     virtual bool extraChromeContains(const QPoint& /*local*/) const { return false; }
     virtual void setExtraChromeVisible(bool /*vis*/) {}
     // 边框展开进度（0=隐藏光晕悬停，1=展开矩形悬停），额外 chrome 跟 lock/pin 同步。
@@ -667,6 +753,7 @@ protected:
                                     bool /*transitioning*/) {}
 
     bool resizing() const { return resizing_; }
+    bool chromeLocked() const { return locked_; }
 
 public:
     // 供叶子等额外 chrome 方钮复用，与 frame/lock/pin 同绘制基线。
@@ -711,6 +798,12 @@ public:
         return pen;
     }
 
+    static QPen overlayEditOutline() {
+        QPen pen(QColor(255, 255, 255, 220), 1.5, Qt::DashLine);
+        pen.setCosmetic(true);
+        return pen;
+    }
+
     static void beginCrispIconPaint(QPainter& p, const QWidget* w) {
         p.setRenderHint(QPainter::Antialiasing, true);
         p.setRenderHint(QPainter::TextAntialiasing, false);
@@ -750,7 +843,7 @@ public:
     }
 
     void paintEvent(QPaintEvent*) override {
-        if (r_ <= 0) return;
+        if (embedded_ || r_ <= 0) return;
 
         const auto& C = theme();
         const qreal cx = centerX();
@@ -763,6 +856,11 @@ public:
         QPainterPath clip;
         clip.addEllipse(cx - r_, cy - r_, r_ * 2, r_ * 2);
         p.setClipPath(clip);
+        if (demoStrip_) {
+            p.fillRect(kShadowW, kShadowW, width() - 2 * kShadowW, kTopbarH - kShadowW,
+                       QColor(C.sidebar));
+            return;
+        }
 
         // 阴影先画，边框后画：最内圈与边框重叠但不会盖掉细边框。
         // 高质量模式下用抗锯齿圆角环，避免拖拽时阴影锯齿与暗化不同步。
@@ -819,12 +917,8 @@ public:
 
     void resizeEvent(QResizeEvent* event) override {
         QWidget::resizeEvent(event);
-        const int leftTotal = kCircleOff + kBtnW * 3;
-        // 顶栏内容整体让出外圈阴影。
-        const QRect leftGeo(kShadowW, kShadowW, leftTotal, kTopbarH - kShadowW);
-        leftBox_->setGeometry(leftGeo);
-        layoutExtraChrome(leftGeo);
-        content_->setGeometry(0, kTopbarH, width(), height() - kTopbarH);
+        resizeChrome();
+        syncContentGeometry();
         // 边框已展开时半径跟随窗口，否则放大后圆形 clip 会裁掉新边框。
         if (freeze_->frozen() && r_ > kTopbarH * 0.5) r_ = maxRadius();
         updateLeftBoxMask();
@@ -844,7 +938,7 @@ public:
             return QWidget::eventFilter(watched, event);
         }
         auto* w = qobject_cast<QWidget*>(watched);
-        if (!w || !content_ || locked_) return QWidget::eventFilter(watched, event);
+        if (!w || !content_ || embedded_ || locked_) return QWidget::eventFilter(watched, event);
         if (w != content_ && !content_->isAncestorOf(w)) {
             return QWidget::eventFilter(watched, event);
         }
@@ -863,6 +957,11 @@ public:
     }
 
     void mousePressEvent(QMouseEvent* event) override {
+        if (demoStrip_) return;
+        if (embedded_) {
+            QWidget::mousePressEvent(event);
+            return;
+        }
         if (event->button() != Qt::LeftButton) return;
         bringHostForward();
         if (locked_) return;
@@ -876,6 +975,10 @@ public:
     }
 
     void mouseMoveEvent(QMouseEvent* event) override {
+        if (embedded_) {
+            QWidget::mouseMoveEvent(event);
+            return;
+        }
         const QPoint pos = event->position().toPoint();
         if (locked_) {
             syncHoverCursor(pos);
@@ -924,7 +1027,7 @@ private:
     }
 
     bool borderActionsEnabled() const {
-        return borderShown_ && !transitioning_ && !locked_;
+        return !demoStrip_ && borderShown_ && !transitioning_ && !locked_;
     }
 
     BorderAction hitBorderAction(const QPoint& pos) const {
@@ -1289,9 +1392,93 @@ private:
         QVariantAnimation* hoverAnim_ = nullptr;
     };
 
-    // 三钮等距：邻近显隐圆心取 leftBox 几何中心（含阴影内缩）。
-    static qreal centerX() { return kShadowW + kCircleOff + (kBtnW * 3) / 2.0; }
+    class MergeBoxButton final : public QPushButton {
+    public:
+        explicit MergeBoxButton(QWidget* parent) : QPushButton(parent) {
+            setFixedSize(kBtnW, kTopbarH - kShadowW);
+            setCursor(Qt::PointingHandCursor);
+            setAccessibleName(QStringLiteral("合并至大屏"));
+            polishChromeButton(this);
+            diagonal_.setDuration(kLockAnimMs);
+            hover_.setDuration(kHoverAnimMs);
+            QObject::connect(&diagonal_, &QVariantAnimation::valueChanged, this,
+                             [this](const QVariant& value) {
+                diagonalProgress_ = value.toReal();
+                update();
+            });
+            QObject::connect(&hover_, &QVariantAnimation::valueChanged, this,
+                             [this](const QVariant& value) {
+                hoverProgress_ = value.toReal();
+                update();
+            });
+        }
+
+        void setSelected(bool selected, std::function<void()> finished) {
+            if (finished) {
+                QObject::connect(&diagonal_, &QVariantAnimation::finished, this,
+                                 std::move(finished), Qt::SingleShotConnection);
+            }
+            startHoverAnimation(&diagonal_, diagonalProgress_, selected ? 1.0 : 0.0);
+        }
+
+        void setAccent(qreal accent) {
+            accent_ = accent;
+            update();
+        }
+
+    protected:
+        void enterEvent(QEnterEvent* event) override {
+            QPushButton::enterEvent(event);
+            startHoverAnimation(&hover_, hoverProgress_, 1.0);
+        }
+
+        void leaveEvent(QEvent* event) override {
+            QPushButton::leaveEvent(event);
+            startHoverAnimation(&hover_, hoverProgress_, 0.0);
+        }
+
+        void paintEvent(QPaintEvent*) override {
+            QPainter painter(this);
+            paintChromeHover(painter, rect(), hoverProgress_, accent_);
+            beginCrispIconPaint(painter, this);
+            const auto box = iconBox();
+            const auto color = accentIconColor(accent_);
+            drawCrispRoundBox(painter, box, kIconBoxRadius, color);
+            if (diagonalProgress_ > 0.0) {
+                QPainterPath clip;
+                clip.addRoundedRect(box, kIconBoxRadius, kIconBoxRadius);
+                painter.setClipPath(clip);
+                const QLineF line(box.topLeft(), box.bottomRight());
+                painter.drawLine(line.p1(), line.pointAt(diagonalProgress_));
+            }
+        }
+
+    private:
+        QVariantAnimation diagonal_;
+        QVariantAnimation hover_;
+        qreal diagonalProgress_ = 0.0;
+        qreal hoverProgress_ = 0.0;
+        qreal accent_ = 1.0;
+    };
+
+    int chromeButtonCount() const { return onMergeClicked_ ? 4 : 3; }
+    qreal centerX() const { return kShadowW + kCircleOff + kBtnW * chromeButtonCount() / 2.0; }
     static qreal centerY() { return kShadowW + (kTopbarH - kShadowW) / 2.0; }
+
+    void resizeChrome() {
+        const QRect leftGeo(kShadowW, kShadowW, kCircleOff + kBtnW * chromeButtonCount(),
+                            kTopbarH - kShadowW);
+        leftBox_->setGeometry(leftGeo);
+        layoutExtraChrome(leftGeo);
+    }
+
+    void syncContentGeometry() {
+        const QMargins margins = embedded_ ? QMargins{} : clipToInnerFrame_
+            ? innerFrameMargins() : QMargins(0, kTopbarH, 0, 0);
+        content_->setGeometry(margins.left(), margins.top(),
+                              qMax(0, width() - margins.left() - margins.right()),
+                              qMax(0, height() - margins.top() - margins.bottom()));
+    }
 
     void refreshChrome() {
         if (leftBox_) {
@@ -1300,11 +1487,12 @@ private:
         frame_->update();
         lock_->update();
         pin_->update();
+        merge_->update();
         update(QRect(width() - kBtnW * 2, 0, kBtnW * 2, kTopbarH));
     }
 
     void bringHostForward() {
-        if (!win_) return;
+        if (!win_ || demoStrip_) return;
         win_->raise();
         win_->activateWindow();
 #ifdef Q_OS_WIN
@@ -1332,12 +1520,14 @@ private:
     }
 
     void updateProximity(const QPoint& local) {
-        if (transitioning_) return;
+        if (embedded_ || transitioning_) return;
         const QPoint center(static_cast<int>(centerX()), static_cast<int>(centerY()));
         if (QLineF(local, center).length() <= proximityRadiusPx()) {
             hideTimer_->stop();
-            controlsNear_ = true;
-            refreshControlVisibility();
+            if (!controlsNear_) {
+                controlsNear_ = true;
+                refreshControlVisibility();
+            }
         } else if (controlsNear_ && !hideTimer_->isActive()) {
             hideTimer_->start();
         }
@@ -1357,13 +1547,14 @@ private:
     }
 
     void refreshControlVisibility() {
-        const bool showChrome = borderShown_ || frameForced_ || controlsNear_ || transitioning_;
+        const bool showChrome = !embedded_ && (borderShown_ || frameForced_ || controlsNear_ || transitioning_);
         const QRect dirty = leftBox_ ? leftBox_->geometry()
                                      : QRect(0, 0, kCircleOff + kBtnW * 3, kTopbarH);
         leftBox_->setVisible(showChrome);
         frame_->setVisible(showChrome);
         lock_->setVisible(showChrome);
         pin_->setVisible(showChrome);
+        merge_->setVisible(showChrome && bool(onMergeClicked_));
         setExtraChromeVisible(showChrome);
         if (showChrome) {
             leftBox_->raise();
@@ -1406,23 +1597,26 @@ private:
         for (QWidget* c : kids) watchMouseTree(c);
     }
 
-    void applyCursor(Qt::CursorShape shape, const QPoint& local) {
+    void applyCursor(Qt::CursorShape shape, const QPoint& local, bool updateWidgets = true) {
         auto set = [shape](QWidget* w) {
             if (w && w->cursor().shape() != shape) w->setCursor(shape);
         };
-        set(this);
-        set(win_);
-        set(content_);
-        if (QWidget* hit = childAt(local)) {
-            set(hit);
-            for (QWidget* p = hit->parentWidget(); p && p != this; p = p->parentWidget()) {
-                set(p);
+        if (updateWidgets) {
+            set(this);
+            set(win_);
+            set(content_);
+            if (QWidget* hit = childAt(local)) {
+                set(hit);
+                for (QWidget* p = hit->parentWidget(); p && p != this; p = p->parentWidget()) {
+                    set(p);
+                }
             }
         }
 #ifdef Q_OS_WIN
         // WM_SETCURSOR 路径靠这里真正改系统指针；必须覆盖 PointingHand。
         LPCWSTR id = IDC_ARROW;
         switch (shape) {
+        case Qt::SizeAllCursor: id = IDC_SIZEALL; break;
         case Qt::SizeHorCursor: id = IDC_SIZEWE; break;
         case Qt::SizeVerCursor: id = IDC_SIZENS; break;
         case Qt::SizeFDiagCursor: id = IDC_SIZENWSE; break;
@@ -1543,16 +1737,22 @@ private:
     FrameBoxButton* frame_ = nullptr;
     LockBoxButton* lock_ = nullptr;
     PinBoxButton* pin_ = nullptr;
+    MergeBoxButton* merge_ = nullptr;
     QTimer* hideTimer_ = nullptr;
+    QTimer* proximityTimer_ = nullptr;
     QTimer* contentThrottle_ = nullptr;
     std::unique_ptr<liveaio::util::OverlayResizeFreeze> freeze_;
     std::function<void()> onFrameClicked_;
     std::function<void()> onLockClicked_;
     std::function<void()> onPinClicked_;
+    std::function<void()> onMergeClicked_;
     std::function<void()> onMinimize_;
     std::function<void()> onClose_;
     qreal r_ = 0.0;
     bool borderShown_ = true;
+    bool embedded_ = false;
+    bool clipToInnerFrame_ = false;
+    bool demoStrip_ = false;
     bool frameForced_ = false;
     bool locked_ = false;
     bool transitioning_ = false;
@@ -1569,17 +1769,22 @@ private:
 // 半透明悬浮窗：几何持久化 + 波纹展开动画，供弹幕机/加班机复用。
 class RippleOverlayWindow : public QMainWindow {
 public:
-    RippleOverlayWindow(const QString& title, const QString& geoKey)
-        : QMainWindow(nullptr, Qt::FramelessWindowHint | Qt::Window), geoKey_(geoKey) {
-        setAttribute(Qt::WA_TranslucentBackground);
+    RippleOverlayWindow(const QString& title, const QString& geoKey, QWidget* parent = nullptr)
+        : QMainWindow(parent, parent ? Qt::Widget : Qt::FramelessWindowHint | Qt::Window),
+          geoKey_(geoKey) {
         setAttribute(Qt::WA_QuitOnClose, false);
-        // 独立 HWND / 后备缓冲：减少与设置页、主页面同树脏区批处理互相拖累。
-        setAttribute(Qt::WA_NativeWindow, true);
-        setAttribute(Qt::WA_DontCreateNativeAncestors, true);
-        liveaio::util::enableCaptureTransparency(this);
+        if (parent) {
+            // QMainWindow adds Qt::Window in its constructor.
+            setWindowFlags(Qt::Widget);
+        } else {
+            setAttribute(Qt::WA_TranslucentBackground);
+            // 独立 HWND / 后备缓冲：避免与主页面共享脏区。
+            setAttribute(Qt::WA_NativeWindow, true);
+            setAttribute(Qt::WA_DontCreateNativeAncestors, true);
+            liveaio::util::enableCaptureTransparency(this);
+            winId();
+        }
         setWindowTitle(title);
-        // 尽早实例化原生窗口，避免和别的 Qt 窗一起延迟合成。
-        winId();
         setStyleSheet(liveaio::util::popupChromeQss());
         liveaio::util::onThemeChange(this, [this](const QString&) {
             setStyleSheet(liveaio::util::popupChromeQss());
@@ -1598,12 +1803,65 @@ public:
     }
 
     void setOnClosed(std::function<void()> cb) { onClosed_ = std::move(cb); }
+    void setOnScreenChromeChanged(std::function<void()> cb) { onScreenChromeChanged_ = std::move(cb); }
 
     void setGeometryKey(const QString& key) { geoKey_ = key; }
 
+    RippleOverlayRoot* mountedRoot() const { return root_; }
+
+    void restoreScreenChrome(const BigScreenLayout& layout) {
+        shown_ = layout.frameShown;
+        locked_ = layout.locked;
+        setPinned(layout.pinned);
+        syncScreenChrome();
+    }
+
+    void recordScreenChrome(BigScreenLayout& layout) const {
+        layout.frameShown = shown_;
+        layout.locked = locked_;
+        layout.pinned = pinned_;
+    }
+
+    void animateScreenTransfer(bool reveal, std::function<void()> finished = {}) {
+        if (!root_) return;
+        firstShow_ = false;
+        anim_->stop();
+        const qreal radius = root_->maxRadius();
+        auto* ripple = new QVariantAnimation(this);
+        ripple->setDuration(460);
+        ripple->setEasingCurve(QEasingCurve::OutQuart);
+        ripple->setStartValue(reveal ? 1.0 : radius);
+        ripple->setEndValue(reveal ? radius : 1.0);
+        root_->setChromeState(true, locked_, true);
+        const auto clip = [this](qreal value) {
+            if (!root_) return;
+            const int r = qMax(1, qCeil(value));
+            const auto origin = root_->rippleOrigin();
+            root_->setMask(QRegion(origin.x() - r, origin.y() - r, r * 2, r * 2, QRegion::Ellipse));
+            root_->setRadius(value);
+        };
+        clip(reveal ? 1.0 : radius);
+        QObject::connect(ripple, &QVariantAnimation::valueChanged, this,
+                         [clip](const QVariant& value) { clip(value.toReal()); });
+        QObject::connect(ripple, &QVariantAnimation::finished, this,
+                         [this, ripple, reveal, finished = std::move(finished)]() {
+            ripple->deleteLater();
+            if (!reveal) hide();
+            if (root_) {
+                root_->clearMask();
+                syncScreenChrome();
+            }
+            if (finished) finished();
+        });
+        if (reveal) {
+            show();
+        }
+        ripple->start();
+    }
+
     RippleOverlayRoot* takeRoot() {
         RippleOverlayRoot* r = root_;
-        setCentralWidget(nullptr);
+        takeCentralWidget();
         root_ = nullptr;
         return r;
     }
@@ -1619,6 +1877,7 @@ public:
         anim_->setStartValue(animR_);
         anim_->setEndValue(shown_ ? std::max(root_->maxRadius(), 1.0) : 0.0);
         anim_->start();
+        if (onScreenChromeChanged_) onScreenChromeChanged_();
     }
 
     void setFrameShown(bool shown) {
@@ -1667,6 +1926,7 @@ public:
             anim_->setStartValue(animR_);
             anim_->setEndValue(0.0);
             anim_->start();
+            if (onScreenChromeChanged_) onScreenChromeChanged_();
             return;
         }
         if (!locked_ && wasLocked) {
@@ -1676,9 +1936,11 @@ public:
             anim_->setStartValue(animR_);
             anim_->setEndValue(root_ ? std::max(root_->maxRadius(), 1.0) : 0.0);
             anim_->start();
+            if (onScreenChromeChanged_) onScreenChromeChanged_();
             return;
         }
         if (root_) root_->setChromeState(shown_, locked_, false);
+        if (onScreenChromeChanged_) onScreenChromeChanged_();
     }
 
     // 置顶与锁定无关：锁定时仍可开关；不强制绑定边框显隐。
@@ -1692,6 +1954,7 @@ public:
             raise();
             update();
         }
+        if (onScreenChromeChanged_) onScreenChromeChanged_();
     }
 
     bool frameShown() const { return shown_; }
@@ -1777,6 +2040,11 @@ protected:
     RippleOverlayRoot* root() const { return root_; }
     bool animRunning() const { return anim_->state() == QAbstractAnimation::Running; }
 
+    void resizeEvent(QResizeEvent* event) override {
+        QMainWindow::resizeEvent(event);
+        if (!isWindow() && !animRunning()) syncRadiusAfterResize();
+    }
+
     void showEvent(QShowEvent* event) override {
         QMainWindow::showEvent(event);
         if (!firstShow_) return;
@@ -1795,6 +2063,7 @@ protected:
 
     void hideEvent(QHideEvent* event) override {
         QMainWindow::hideEvent(event);
+        if (geoKey_.isEmpty()) return;
         const QRect geo = geometry();
         writeConfigValue(geoKey_, QVariantMap{
             {QStringLiteral("x"), geo.x()},
@@ -1848,6 +2117,7 @@ protected:
     }
 
     void applyTopmost(bool on) {
+        if (!isWindow()) return;
 #ifdef Q_OS_WIN
         const HWND hwnd = reinterpret_cast<HWND>(winId());
         if (!hwnd) return;
@@ -1867,6 +2137,13 @@ protected:
     }
 
 private:
+    void syncScreenChrome() {
+        if (!root_) return;
+        animR_ = shown_ ? root_->maxRadius() : 0.0;
+        root_->setRadius(animR_);
+        root_->setChromeState(shown_, locked_, false);
+    }
+
     QString geoKey_;
     RippleOverlayRoot* root_ = nullptr;
     QVariantAnimation* anim_ = nullptr;
@@ -1877,12 +2154,15 @@ private:
     bool pinned_ = false;
     bool firstShow_ = true;
     std::function<void()> onClosed_;
+    std::function<void()> onScreenChromeChanged_;
 };
 
 class SharedOverlayShell final : public RippleOverlayWindow {
 public:
-    explicit SharedOverlayShell(const QString& key)
-        : RippleOverlayWindow(QStringLiteral("悬浮窗"), key) {}
+    explicit SharedOverlayShell(const QString& key, QWidget* parent = nullptr)
+        : RippleOverlayWindow(QStringLiteral("悬浮窗"), key, parent) {}
+
+    void mountNewRoot(RippleOverlayRoot* root) { attachRoot(root); }
 
     void prepare(const QString& title, const QString& geoKey, int minW, int minH, int defW, int defH) {
         resetChromeForOpen();
@@ -1908,7 +2188,7 @@ public:
     bool hasMountedContent() const { return root() != nullptr; }
 };
 
-enum class OverlayToolId { None, Danmu, Overtime, Leaf };
+enum class OverlayToolId { None, Danmu, Overtime, Leaf, Lyrics };
 
 class OverlayHostService final : public QObject {
 public:
@@ -1922,7 +2202,43 @@ public:
     // past teardown and let closedCb tryRelease delete the runtime under show().
     bool isToolActive(OverlayToolId id) const {
         const Slot* s = slot(id);
-        return s && s->shell && s->shell->hasMountedContent();
+        return s && (s->embeddedRoot || (s->shell && s->shell->hasMountedContent()));
+    }
+
+    QString screenOwner(OverlayToolId tool) const {
+        const Slot* s = slot(tool);
+        return s && s->embeddedRoot ? s->screenId : QString{};
+    }
+
+    RippleOverlayRoot* moveToScreen(OverlayToolId tool, const QString& screenId, QWidget* parent) {
+        Slot* s = slot(tool);
+        if (!s || !parent || screenId.isEmpty() || !isToolActive(tool)) return nullptr;
+        RippleOverlayRoot* root = s->embeddedRoot.data();
+        if (!root) {
+            s->shell->hide();
+            root = s->shell->takeRoot();
+        }
+        if (!root) return nullptr;
+        s->embeddedRoot = root;
+        s->screenId = screenId;
+        root->setParent(parent);
+        root->setEmbedded(true);
+        root->show();
+        return root;
+    }
+
+    void closeScreenComponent(OverlayToolId tool, const QString& screenId) {
+        Slot* s = slot(tool);
+        if (!s || !s->embeddedRoot || s->screenId != screenId) return;
+        auto* root = s->embeddedRoot.data();
+        root->attachComponentChrome(nullptr);
+        s->embeddedRoot.clear();
+        s->screenId.clear();
+        root->hide();
+        root->setOnClose(nullptr);
+        const auto closed = std::exchange(s->closedCb, {});
+        if (closed) closed();
+        s->destroyer.enqueue(root);
     }
 
     // 预备壳（不 show）：进设置页 ensure 时调用，不提前挂 Root / 不渲染。
@@ -1944,7 +2260,7 @@ public:
         if (!root) return;
 
         Slot* s = slot(tool);
-        if (!s) return;
+        if (!s || s->embeddedRoot) return;
         if (s->shell && s->shell->hasMountedContent()) detachContent(*s, s->closedCb);
         s->closedCb = std::move(onClosed);
 
@@ -1953,8 +2269,12 @@ public:
         s->shell->setOnClosed([this, tool]() { teardown(tool); });
         s->shell->mountRoot(root, s->destroyer);
         root->setOnClose([this, tool]() { teardown(tool); });
-        s->shell->show();
-        s->shell->activateWindow();
+        root->setOnMergeClicked([this, tool]() { selectMerge(toolKey(tool)); });
+        root->setMergeSelected(false);
+        if (!openingScreen_) {
+            s->shell->show();
+            s->shell->activateWindow();
+        }
         refreshOverlayCpuBudget();
         QPointer<SharedOverlayShell> guard(s->shell);
         QTimer::singleShot(0, s->shell, [guard]() {
@@ -1964,7 +2284,8 @@ public:
 
     void teardown(OverlayToolId tool, std::function<void()> done = nullptr) {
         Slot* s = slot(tool);
-        if (!s) return;
+        if (!s || s->embeddedRoot) return;
+        if (mergeFirst_ == toolKey(tool)) mergeFirst_.clear();
         std::function<void()> cb = done ? done : s->closedCb;
         s->closedCb = nullptr;
         detachContent(*s, cb);
@@ -1973,7 +2294,7 @@ public:
 
     bool command(OverlayToolId tool, const QString& action) {
         Slot* s = slot(tool);
-        if (!s || !s->shell || !isToolActive(tool)) return false;
+        if (!s || s->embeddedRoot || !s->shell || !isToolActive(tool)) return false;
         if (action == QStringLiteral("close")) {
             teardown(tool);
             return true;
@@ -1984,6 +2305,7 @@ public:
     int stateBits(OverlayToolId tool) const {
         const Slot* s = slot(tool);
         if (!s || !s->shell || !isToolActive(tool)) return 0;
+        if (s->embeddedRoot) return 16;
         return 1
             | (s->shell->frameShown() ? 2 : 0)
             | (s->shell->locked() ? 4 : 0)
@@ -1992,32 +2314,97 @@ public:
 
     // 主窗全退出（非托盘收起）时连锁拆掉所有透明悬浮窗。
     void closeAll() {
-        teardown(OverlayToolId::Danmu);
-        teardown(OverlayToolId::Overtime);
-        teardown(OverlayToolId::Leaf);
+        const auto ids = screens_.keys();
+        for (const auto& id : ids) closeBigScreen(id);
+        for (const auto tool : {OverlayToolId::Danmu, OverlayToolId::Overtime, OverlayToolId::Leaf,
+                                OverlayToolId::Lyrics}) {
+            if (const auto owner = screenOwner(tool); !owner.isEmpty()) {
+                closeScreenComponent(tool, owner);
+            }
+            teardown(tool);
+        }
+    }
+
+    static QString toolKey(OverlayToolId id) {
+        switch (id) {
+        case OverlayToolId::Danmu: return QStringLiteral("danmu");
+        case OverlayToolId::Overtime: return QStringLiteral("overtime");
+        case OverlayToolId::Leaf: return QStringLiteral("leaf");
+        case OverlayToolId::Lyrics: return QStringLiteral("lyrics");
+        default: return {};
+        }
+    }
+
+    static OverlayToolId toolFromKey(const QString& key) {
+        if (key == QLatin1String("danmu")) return OverlayToolId::Danmu;
+        if (key == QLatin1String("overtime")) return OverlayToolId::Overtime;
+        if (key == QLatin1String("leaf")) return OverlayToolId::Leaf;
+        if (key == QLatin1String("lyrics")) return OverlayToolId::Lyrics;
+        return OverlayToolId::None;
+    }
+
+    bool openBigScreen(const QString& id, const std::function<bool(const QString&)>& openTool);
+    void closeBigScreen(const QString& id);
+    bool editBigScreen(const QString& id, const QString& action,
+                       const std::function<bool(const QString&)>& openTool);
+    QVariantList bigScreenOverview() const;
+    bool isBigScreenOpen(const QString& id) const { return screens_.contains(id); }
+    int bigScreenState(const QString& id) const;
+    void watchScreenOwnership(OverlayToolId tool, QWidget* panel, std::function<void()> refresh) {
+        auto* timer = new QTimer(panel);
+        QObject::connect(timer, &QTimer::timeout, panel,
+            [this, tool, owner = screenOwner(tool), refresh = std::move(refresh)]() mutable {
+                const auto current = screenOwner(tool);
+                if (current == owner) return;
+                owner = current;
+                refresh();
+            });
+        timer->start(350);
+    }
+    QVariantList savedBigScreens() const {
+        return configValue(QStringLiteral("overlay_big_screens")).toList();
     }
 
 private:
+    struct ActiveScreen {
+        BigScreenLayout layout;
+        QPointer<SharedOverlayShell> shell;
+    };
+
+    void selectMerge(const QString& key);
+    SharedOverlayShell* mergeShell(const QString& key);
+    BigScreenLayout mergeLayout(const QString& key);
+    void mountBigScreen(BigScreenLayout layout);
+    void saveBigScreen(const BigScreenLayout& layout);
+    QMap<QString, ActiveScreen> screens_;
+    QString mergeFirst_;
+    bool merging_ = false;
+    bool openingScreen_ = false;
+
     struct Slot {
         explicit Slot(QObject* parent) : destroyer(parent) {}
         SharedOverlayShell* shell = nullptr;
+        QPointer<RippleOverlayRoot> embeddedRoot;
+        QString screenId;
         WidgetDeferredDestroy destroyer;
         std::function<void()> closedCb;
     };
 
     explicit OverlayHostService(QObject* parent)
-        : QObject(parent), danmu_(this), overtime_(this), leaf_(this) {}
+        : QObject(parent), danmu_(this), overtime_(this), leaf_(this), lyrics_(this) {}
 
     Slot* slot(OverlayToolId id) {
         if (id == OverlayToolId::Danmu) return &danmu_;
         if (id == OverlayToolId::Overtime) return &overtime_;
         if (id == OverlayToolId::Leaf) return &leaf_;
+        if (id == OverlayToolId::Lyrics) return &lyrics_;
         return nullptr;
     }
     const Slot* slot(OverlayToolId id) const {
         if (id == OverlayToolId::Danmu) return &danmu_;
         if (id == OverlayToolId::Overtime) return &overtime_;
         if (id == OverlayToolId::Leaf) return &leaf_;
+        if (id == OverlayToolId::Lyrics) return &lyrics_;
         return nullptr;
     }
 
@@ -2045,6 +2432,7 @@ private:
         if (tool == OverlayToolId::Danmu) key = QStringLiteral("danmu_window_geometry");
         else if (tool == OverlayToolId::Overtime) key = QStringLiteral("overtime_window_geometry");
         else if (tool == OverlayToolId::Leaf) key = QStringLiteral("leaf_window_geometry");
+        else if (tool == OverlayToolId::Lyrics) key = QStringLiteral("lyrics_window_geometry");
         s.shell = new SharedOverlayShell(key);
     }
 
@@ -2060,6 +2448,7 @@ private:
     Slot danmu_;
     Slot overtime_;
     Slot leaf_;
+    Slot lyrics_;
 };
 
 // 旧 memo._section：卡片 + 标题 + 若干「文字 / 控件」行。

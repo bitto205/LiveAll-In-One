@@ -1,6 +1,7 @@
 package listener
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,9 +20,10 @@ const (
 )
 
 var (
-	proxySwitchRE = regexp.MustCompile(`(\.commandLine\.appendSwitch\s*\(\s*["']proxy-server["'],\s*["'])([^"']*?)(["'])`)
-	spawnTraceRE  = regexp.MustCompile(`;\(function\(\)\{var c=require\("child_process"\);try\{c\.spawn\("[^"]+",\[\],\{detached:false,stdio:"ignore",windowsHide:true\}\);\}catch\(e\)\{\}\}\)\(\);`)
-	proxyInjectRE = regexp.MustCompile(`\w+\.commandLine\.appendSwitch\("proxy-server","127\.0\.0\.1:19088,direct://"\);`)
+	companionPatchMu sync.Mutex
+	proxySwitchRE    = regexp.MustCompile(`(\.commandLine\.appendSwitch\s*\(\s*["']proxy-server["'],\s*["'])([^"']*?)(["'])`)
+	spawnTraceRE     = regexp.MustCompile(`;\(function\(\)\{var c=require\("child_process"\);try\{c\.spawn\("[^"]+",\[\],\{detached:false,stdio:"ignore",windowsHide:true\}\);\}catch\(e\)\{\}\}\)\(\);`)
+	proxyInjectRE    = regexp.MustCompile(`\w+\.commandLine\.appendSwitch\("proxy-server","127\.0\.0\.1:19088,direct://"\);`)
 )
 
 func aioDataDir() string {
@@ -230,6 +233,11 @@ func spawnAnchoredToProxy(body, spawn, proxyInject string) bool {
 
 // PatchCompanion patches companion index.js and deploys proxy_shell.exe.
 func PatchCompanion(root string) (bool, string) {
+	companionPatchMu.Lock()
+	defer companionPatchMu.Unlock()
+	if err := requireCompanionStopped(GetCompanionInstallDir(root)); err != nil {
+		return false, err.Error()
+	}
 	path := FindIndexJS(root)
 	if path == "" {
 		return false, "Companion install directory not found"
@@ -240,8 +248,13 @@ func PatchCompanion(root string) (bool, string) {
 	}
 	dest := filepath.Join(filepath.Dir(path), shellProcess)
 	if IsCompanionPatched(root) {
-		_ = InstallCACert()
-		return true, "Already patched"
+		if err := copyFile(src, dest); err != nil {
+			return false, fmt.Sprintf("update proxy_shell.exe: %v", err)
+		}
+		if err := BootstrapProxyShellCA(dest); err != nil {
+			return false, err.Error()
+		}
+		return true, "Patch verified; proxy_shell updated. Restart companion app to take effect."
 	}
 	original, err := os.ReadFile(path)
 	if err != nil {
@@ -255,17 +268,28 @@ func PatchCompanion(root string) (bool, string) {
 	if err := copyFile(src, dest); err != nil {
 		return false, fmt.Sprintf("copy proxy_shell.exe: %v", err)
 	}
-	if err := os.WriteFile(path, []byte(newContent), 0644); err != nil {
+	if err := BootstrapProxyShellCA(dest); err != nil {
+		return false, err.Error()
+	}
+	if err := replaceCompanionFile(path, []byte(newContent)); err != nil {
 		return false, fmt.Sprintf("write index.js: %v", err)
 	}
 	b, _ := json.MarshalIndent(cat, "", "  ")
-	_ = os.WriteFile(catalogPath(), b, 0644)
-	_ = InstallCACert()
-	_ = BootstrapProxyShellCA(dest)
+	if err := replaceCompanionFile(catalogPath(), b); err != nil {
+		if restoreErr := replaceCompanionFile(path, original); restoreErr != nil {
+			return false, fmt.Sprintf("save catalog: %v; rollback index.js: %v", err, restoreErr)
+		}
+		return false, fmt.Sprintf("save catalog: %v (index.js restored)", err)
+	}
 	return true, "Patch successful. Restart companion app to take effect."
 }
 
 func UnpatchCompanion(root string) (bool, string) {
+	companionPatchMu.Lock()
+	defer companionPatchMu.Unlock()
+	if err := requireCompanionStopped(GetCompanionInstallDir(root)); err != nil {
+		return false, err.Error()
+	}
 	path := FindIndexJS(root)
 	if path == "" {
 		return false, "Companion install not found"
@@ -278,7 +302,7 @@ func UnpatchCompanion(root string) (bool, string) {
 	if contentHasPatchTraces(restored) {
 		return false, "patch traces remain"
 	}
-	if err := os.WriteFile(path, []byte(restored), 0644); err != nil {
+	if err := replaceCompanionFile(path, []byte(restored)); err != nil {
 		return false, fmt.Sprintf("write index.js: %v", err)
 	}
 	_ = os.Remove(catalogPath())
@@ -345,7 +369,28 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(dst, in, 0644)
+	return replaceCompanionFile(dst, in)
+}
+
+// Stage complete contents beside the destination. Never truncate a working JS
+// entry or executable when a locked file, disk error or interrupted copy occurs.
+func replaceCompanionFile(path string, data []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".liveaio-update-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	if _, err = file.Write(data); err == nil {
+		err = file.Sync()
+	}
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(file.Name(), path)
 }
 
 func caPaths() (cert, key string) {
@@ -368,14 +413,12 @@ func BootstrapProxyShellCA(shellExe string) error {
 	if shellExe == "" {
 		return nil
 	}
-	cmd := exec.Command(shellExe)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, shellExe, "--init-ca")
 	hideCmd(cmd)
-	if err := cmd.Start(); err != nil {
-		return InstallCACert()
-	}
-	time.Sleep(2 * time.Second)
-	if cmd.Process != nil {
-		_ = cmd.Process.Kill()
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("initialize proxy CA: %w", err)
 	}
 	return InstallCACert()
 }
@@ -397,7 +440,7 @@ func PageCheckRoute4(root string) map[string]any {
 		"is_patched":            patched,
 		"index_patched":         patched,
 		"index_modified":        index != "" && contentHasPatchTraces(mustRead(index)),
-		"exe_identical":         patched,
+		"exe_identical":         false,
 		"exe_in_place":          false,
 		"patch_needed":          index != "" && !patched,
 		"message":               "",
@@ -414,6 +457,7 @@ func PageCheckRoute4(root string) map[string]any {
 			}
 		}
 	}
+	out["patch_needed"] = index != "" && (!patched || out["exe_identical"] != true)
 	// CA install belongs to patch/bootstrap, not every route.env poll (entering
 	// the page must not run certutil / probe proxy_shell).
 	return out

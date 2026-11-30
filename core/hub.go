@@ -431,6 +431,7 @@ func (h *hub) handle(c *Conn, env Envelope) {
 
 	case OpShutdown:
 		_ = c.Send(Envelope{"op": OpReady, "bye": true})
+		h.disarmCapture()
 		h.stopCapture()
 		if h.shutdown != nil {
 			h.shutdown()

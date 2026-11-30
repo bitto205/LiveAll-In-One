@@ -124,6 +124,19 @@ public:
             grid->addWidget(card, i / 2, i % 2);
         }
         outer->addWidget(gridHost);
+        auto* preview = new QWidget(this);
+        auto* previewLayout = new QVBoxLayout(preview);
+        previewLayout->setContentsMargins(0, 0, 0, 0);
+        previewLayout->setSpacing(6);
+        preview->hide();
+        QTimer::singleShot(0, preview, [preview, previewLayout]() {
+            if (auto* demo = ToolsPlugin::instance().overlayDemo(preview)) {
+                previewLayout->addWidget(demo);
+                preview->show();
+                demo->show();
+            }
+        });
+        outer->addWidget(preview);
         outer->addStretch();
         refreshTheme();
     }
@@ -857,7 +870,11 @@ private:
             refreshConnBtn();
             return;
         }
-        if (env_.isPatched) {
+        if (env_.isPatched && env_.patchNeeded) {
+            actionBtn_->setText(QStringLiteral("更新 Patch"));
+            setActionEnabled(true);
+            statusLbl_->setText(QStringLiteral("代理程序需要更新，请先断开连接并完全退出直播伴侣，再更新 Patch"));
+        } else if (env_.isPatched) {
             actionBtn_->setText(QStringLiteral("Unpatch"));
             setActionEnabled(true);
             statusLbl_->setText(QStringLiteral("Patch 已完成，如果是首次Patch，请重启直播伴侣"));
@@ -882,7 +899,7 @@ private:
     }
 
     void onActionClicked() {
-        const bool unpatch = env_.isPatched;
+        const bool unpatch = env_.isPatched && !env_.patchNeeded;
         actionBtn_->setText(unpatch ? QStringLiteral("还原中...") : QStringLiteral("Patch 中..."));
         setActionEnabled(false);
         if (core_) {

@@ -15,6 +15,8 @@ static QVector<PageMeta> pageCatalog() {
     return {
         {QStringLiteral("🏠"), QStringLiteral("主页"),
          [](CoreClient* core, QWidget* parent) -> BasePage* { return new HomePage(core, parent); }},
+        {QStringLiteral("🖥"), QStringLiteral("大屏"),
+         [](CoreClient*, QWidget* parent) -> BasePage* { return new BigScreenPage(parent); }},
         {QStringLiteral("⚒"), QStringLiteral("工具"),
          [](CoreClient* core, QWidget* parent) -> BasePage* { return new ToolsPage(core, parent); }},
     };
@@ -38,6 +40,10 @@ public:
         connectNav();
         ensureMainPage(0);
         navigateMain(0);
+
+        auto* overlayPoll = new QTimer(this);
+        QObject::connect(overlayPoll, &QTimer::timeout, this, [this]() { syncOverlayStates(); });
+        overlayPoll->start(400);
 
         applyTheme();
         liveaio::util::onThemeChange(this, [this](const QString&) { applyTheme(); });
@@ -86,6 +92,7 @@ public:
     }
 
     void onCoreStatus(bool connected) {
+        if (!connected) publishedOverlayStates_.clear();
         for (auto* page : pages_) {
             if (page) page->onStatusChange(connected);
         }
@@ -124,6 +131,31 @@ protected:
     }
 
 private:
+    void syncOverlayStates() {
+        auto& tools = ToolsPlugin::instance();
+        if (!core_ || !tools.loaded()) return;
+        QMap<QString, int> states;
+        for (const auto& tool : toolCatalog()) {
+            if (tool.id != QLatin1String("memo")) states.insert(tool.id, tools.overlayState(tool.id));
+        }
+        for (const auto& value : tools.bigScreens()) {
+            const auto row = value.toObject();
+            const auto id = row.value(QStringLiteral("id")).toString();
+            if (!id.isEmpty()) states.insert(QStringLiteral("screen:") + id,
+                                            row.value(QStringLiteral("open")).toBool() ? 1 : 0);
+        }
+        for (auto it = publishedOverlayStates_.cbegin(); it != publishedOverlayStates_.cend(); ++it) {
+            if (!states.contains(it.key())) states.insert(it.key(), 0);
+        }
+        for (auto it = states.cbegin(); it != states.cend(); ++it) {
+            if (publishedOverlayStates_.value(it.key(), -1) == it.value()) continue;
+            core_->send(QJsonObject{{QStringLiteral("op"), QStringLiteral("ui.overlay_state")},
+                                    {QStringLiteral("tool"), it.key()},
+                                    {QStringLiteral("state"), it.value()}});
+        }
+        publishedOverlayStates_ = std::move(states);
+    }
+
     void restoreWindowChrome(bool activate = true) {
         showNormal();
         if (activate) {
@@ -234,6 +266,7 @@ private:
 
     void applyTheme() {
         qApp->setStyleSheet(shellQss());
+        ToolsPlugin::instance().applyTheme(liveaio::util::currentThemeName());
         sidebar_->refreshTheme();
         for (auto* page : pages_) {
             if (page) page->refreshTheme();
@@ -242,6 +275,7 @@ private:
     }
 
     CoreClient* core_ = nullptr;
+    QMap<QString, int> publishedOverlayStates_;
     QVector<PageMeta> metas_;
     QFrame* card_ = nullptr;
     TitleBar* titleBar_ = nullptr;

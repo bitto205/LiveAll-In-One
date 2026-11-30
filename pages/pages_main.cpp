@@ -1,7 +1,8 @@
 #include "pages_common.cpp"
-#include "home_page.cpp"
 #include "tools_page.cpp"
+#include "home_page.cpp"
 #include "settings_page.cpp"
+#include "big_screen_page.cpp"
 #include "main_page.cpp"
 
 #include "liveaio_pages_api.h"

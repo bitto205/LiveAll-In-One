@@ -74,19 +74,28 @@ ShowUnInstDetails show
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
-Function KillApp
-  DetailPrint "正在结束 ${APP_EXE} …"
-  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}" /T'
+!macro LifecyclePreflight PREFIX
+Function ${PREFIX}KillApp
+  DetailPrint "正在安全关闭直播伴侣和 LiveAIO，等待连接清理 …"
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File /oname=installer_preflight.ps1 "installer_preflight.ps1"
+  ; NSIS is 32-bit; use native PowerShell so companion registry/process probes
+  ; see the same 64-bit installation as the application.
+  ${DisableX64FSRedirection}
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\installer_preflight.ps1" -InstallDir "$INSTDIR"'
+  ${EnableX64FSRedirection}
   Pop $0
-  Sleep 500
+  ${If} $0 != 0
+    IfSilent +2
+    MessageBox MB_ICONSTOP "无法确认程序已安全退出，安装/卸载已停止。请先停止直播，完全退出直播伴侣（含托盘）和 LiveAIO，再重试。详见安装日志。"
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
 FunctionEnd
-
-Function un.KillApp
-  DetailPrint "正在结束 ${APP_EXE} …"
-  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}" /T'
-  Pop $0
-  Sleep 500
-FunctionEnd
+!macroend
+!insertmacro LifecyclePreflight ""
+!insertmacro LifecyclePreflight "un."
 
 Function RunExistingUninstaller
   ReadRegStr $R0 HKLM "${REG_UNINST}" "UninstallString"
@@ -94,6 +103,8 @@ Function RunExistingUninstaller
     MessageBox MB_ICONEXCLAMATION "未找到已注册的卸载程序。"
     Abort
   ${EndIf}
+  ; Older installed uninstallers still use taskkill; gate them before launch too.
+  Call KillApp
   ExecWait '$R0 _?=$INSTDIR'
 FunctionEnd
 

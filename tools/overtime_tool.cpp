@@ -1757,11 +1757,17 @@ public:
     }
 
     void normalizeHostAspect() {
+        if (isEmbedded()) return;
         const qreal aspect = preferredWindowAspect();
         const int w = std::max(hostWindow()->minimumWidth(), hostWindow()->width());
         const int h = std::max(hostWindow()->minimumHeight(),
                                static_cast<int>(std::lround(w / aspect)));
         if (std::abs(hostWindow()->height() - h) > 1) hostWindow()->resize(w, h);
+    }
+
+    qreal componentAspect() const override {
+        const QSize preferred = preferredWindowSize();
+        return qreal(preferred.width()) / qMax(1, preferred.height() - kTopbarH);
     }
 
     // 大组件按 0.5cm 边距居中。字号只跟宽度走（各角色自己的 pixel_size/max_px），
@@ -2277,6 +2283,8 @@ private:
         openBtn_ = new liveaio::util::ChromeButton(
             QStringLiteral("打开加班机"), card, liveaio::util::kControlH);
         QObject::connect(openBtn_, &QPushButton::clicked, this, [this]() { toggleOverlay(); });
+        OverlayHostService::instance().watchScreenOwnership(OverlayToolId::Overtime, this,
+            [this]() { refreshOpenBtn(); });
         row->addWidget(openBtn_);
         cl->addLayout(row);
         cl->addWidget(cardDesc(
@@ -2424,6 +2432,7 @@ private:
 
     void toggleOverlay() {
         if (!runtime_) return;
+        if (!OverlayHostService::instance().screenOwner(OverlayToolId::Overtime).isEmpty()) return;
         if (!OverlayHostService::instance().isToolActive(OverlayToolId::Overtime)) {
             publishToolDemand(QStringLiteral("overtime"), true);
         }
@@ -2458,7 +2467,9 @@ private:
         const bool isOpen = OverlayHostService::instance().isToolActive(OverlayToolId::Overtime);
         if (simWidget_) simWidget_->setPushEnabled(isOpen);
         if (!openBtn_) return;
-        openBtn_->setText(isOpen ? QStringLiteral("关闭加班机") : QStringLiteral("打开加班机"));
+        const bool owned = !OverlayHostService::instance().screenOwner(OverlayToolId::Overtime).isEmpty();
+        openBtn_->setEnabled(!owned);
+        openBtn_->setText(owned ? QStringLiteral("大屏中") : isOpen ? QStringLiteral("关闭加班机") : QStringLiteral("打开加班机"));
         openBtn_->setVariant(isOpen ? liveaio::util::ControlVariant::Danger
                                     : liveaio::util::ControlVariant::Outlined);
         openBtn_->update();

@@ -20,6 +20,8 @@ static const QVector<ToolMeta>& toolCatalog() {
          QStringLiteral("透明悬浮加班显示窗口")},
         {QStringLiteral("leaf"), QStringLiteral("🍃"), QStringLiteral("捡叶子"),
          QStringLiteral("送礼堆叶子，拖到垃圾桶消除")},
+        {QStringLiteral("lyrics"), QStringLiteral("♫"), QStringLiteral("歌词"),
+         QStringLiteral("同步显示正在播放的歌词与翻译")},
     };
     return catalog;
 }
@@ -63,6 +65,8 @@ public:
             lib_->resolve("LiveAIO_ToolsOverlayCommand"));
         overlayStateFn_ = reinterpret_cast<OverlayStateFn>(
             lib_->resolve("LiveAIO_ToolsOverlayState"));
+        bigScreensFn_ = reinterpret_cast<BigScreensFn>(lib_->resolve("LiveAIO_ToolsBigScreens"));
+        demoFn_ = reinterpret_cast<DemoFn>(lib_->resolve("LiveAIO_ToolsOverlayDemo"));
         themeFn_ = reinterpret_cast<ThemeFn>(lib_->resolve("LiveAIO_ToolsApplyTheme"));
         warmFn_ = reinterpret_cast<WarmFn>(lib_->resolve("LiveAIO_ToolsWarm"));
         shutdownFn_ = reinterpret_cast<ShutdownFn>(lib_->resolve("LiveAIO_ToolsShutdown"));
@@ -103,6 +107,15 @@ public:
         return overlayStateFn_(toolId.toUtf8().constData());
     }
 
+    QJsonArray bigScreens() {
+        if (!ensureLoaded(nullptr) || !bigScreensFn_) return {};
+        return QJsonDocument::fromJson(QByteArray(bigScreensFn_())).array();
+    }
+
+    QWidget* overlayDemo(QWidget* parent) {
+        return ensureLoaded(nullptr) && demoFn_ ? demoFn_(parent) : nullptr;
+    }
+
     void applyTheme(const QString& name) {
         if (themeFn_) themeFn_(name.toUtf8().constData());
     }
@@ -118,6 +131,8 @@ private:
     using OpenFn = int (*)(const char*);
     using OverlayFn = int (*)(const char*, const char*);
     using OverlayStateFn = int (*)(const char*);
+    using BigScreensFn = const char* (*)();
+    using DemoFn = QWidget* (*)(QWidget*);
     using ThemeFn = void (*)(const char*);
     using WarmFn = void (*)();
     using ShutdownFn = void (*)();
@@ -159,6 +174,8 @@ private:
     OpenFn openFn_ = nullptr;
     OverlayFn overlayFn_ = nullptr;
     OverlayStateFn overlayStateFn_ = nullptr;
+    BigScreensFn bigScreensFn_ = nullptr;
+    DemoFn demoFn_ = nullptr;
     ThemeFn themeFn_ = nullptr;
     WarmFn warmFn_ = nullptr;
     ShutdownFn shutdownFn_ = nullptr;
@@ -223,10 +240,6 @@ public:
         for (auto* lbl : descLabels_) lbl->setStyleSheet(descStyle);
         // OutlinedButton 自绘，主题变更靠 onThemeChange；无需再套 QSS。
         error_->setStyleSheet(qssErrorLabel(13));
-        // 工具窗与主界面同主题：把主题名推进 Tools DLL。
-        if (ToolsPlugin::instance().loaded()) {
-            ToolsPlugin::instance().applyTheme(liveaio::util::currentThemeName());
-        }
     }
 
 protected:

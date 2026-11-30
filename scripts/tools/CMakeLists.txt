@@ -18,6 +18,7 @@ endif()
 find_package(Qt6 REQUIRED COMPONENTS Widgets Network Concurrent OpenGL)
 target_link_libraries(LiveAIOTools PRIVATE
   Qt6::Widgets Qt6::Network Qt6::Concurrent Qt6::OpenGL
+  ole32 sapi
 )
 
 set_target_properties(LiveAIOTools PROPERTIES
