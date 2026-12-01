@@ -1042,10 +1042,11 @@ public:
         scroll_->setFrameShape(QFrame::NoFrame);
         scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         scroll_->viewport()->setAutoFillBackground(false);
+        scroll_->viewport()->setObjectName(QStringLiteral("DropdownSurface"));
         outer->addWidget(scroll_);
 
         host_ = new QWidget(scroll_);
-        host_->setAttribute(Qt::WA_TranslucentBackground);
+        host_->setObjectName(QStringLiteral("DropdownSurface"));
         lay_ = new QVBoxLayout(host_);
         lay_->setContentsMargins(0, 0, 0, 0);
         lay_->setSpacing(kItemGap);
@@ -1057,7 +1058,10 @@ public:
                   const std::function<void(const QString&)>& onSelect, int width,
                   int maxHeight, const QStringList& disabled = {}) {
         while (QLayoutItem* item = lay_->takeAt(0)) {
-            if (QWidget* w = item->widget()) w->deleteLater();
+            if (QWidget* w = item->widget()) {
+                w->hide();
+                w->deleteLater();
+            }
             delete item;
         }
         const ThemePalette& C = theme();
@@ -1092,12 +1096,13 @@ public:
         const int room = std::max(kItemH, maxHeight - 2 * kPad);
         setFixedSize(width, std::min(content, room) + 2 * kPad);
         setStyleSheet(popupChromeQss() + QStringLiteral(
-            "QScrollArea { background: transparent; border: none; }"
+            "QScrollArea { background: %2; border: none; }"
+            "QScrollArea QWidget#DropdownSurface { background: %2; }"
             "QScrollBar:vertical { background: transparent; width: 4px; }"
             "QScrollBar::handle:vertical { background: %1; border-radius: 2px;"
             " min-height: 20px; }"
             "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
-        ).arg(C.border));
+        ).arg(C.border, C.card));
     }
 
     void openAt(QWidget* anchor, const QStringList& items, const QString& current,
@@ -1112,7 +1117,7 @@ public:
         const int belowY = topLeft.y() + anchor->height() + gap;
         const int spaceBelow = avail.isValid() ? avail.bottom() + 1 - belowY : 0;
         const int spaceAbove = avail.isValid() ? topLeft.y() - gap - avail.top() : 0;
-        const int maxHeight = avail.isValid() ? std::max(120, std::max(spaceBelow, spaceAbove)) : 400;
+        const int maxHeight = avail.isValid() ? std::clamp(std::max(spaceBelow, spaceAbove), 120, 320) : 320;
         setItems(items, current, onSelect, width + overshoot * 2, maxHeight, disabled);
 
         int x = topLeft.x() - overshoot;

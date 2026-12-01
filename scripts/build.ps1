@@ -326,26 +326,34 @@ function Invoke-CmakeBuild([string]$OutDir, [string]$QtRoot) {
     }
 
     Stop-LiveAioLockers
+    $firstError = $null
+    $failedTarget = $null
     $ErrorActionPreference = "Continue"
     try {
-        & $cmake --build $cmakeBuildDir --config Release
+        & $cmake --build $cmakeBuildDir --config Release 2>&1 | ForEach-Object {
+            $line = $_.ToString()
+            Write-Host $line
+            if (-not $failedTarget -and $line -match '^FAILED:') { $failedTarget = $line }
+            if (-not $firstError -and $line -match '(?:fatal )?error(?: [A-Z]+\d+)?\s*:|undefined reference|cannot open output file|cannot write|too many sections|file too big') {
+                $firstError = $line
+            }
+        }
         $buildExit = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
     }
     if ($buildExit -ne 0) {
-        $lockHint = ""
-        $holders = Get-Process -ErrorAction SilentlyContinue | Where-Object {
-            ($_.ProcessName -eq "LiveAIO") -or ($_.ProcessName -like "LiveAIO*")
+        $message = "cmake build failed (exit code $buildExit)"
+        if ($firstError) { $message += "`n$firstError" }
+        elseif ($failedTarget) { $message += "`n$failedTarget" }
+        if ($firstError -match 'permission denied|access is denied|sharing violation|LNK1104') {
+            $holders = Get-Process -Name 'LiveAIO*' -ErrorAction SilentlyContinue
+            if ($holders) {
+                $list = ($holders | ForEach-Object { "$($_.ProcessName)($($_.Id))" }) -join ", "
+                $message += "`nLiveAIO is running ($list) and may be holding the output file."
+            }
         }
-        if ($holders) {
-            $lockHint = " (DLL likely locked by: " +
-                (($holders | ForEach-Object { "$($_.ProcessName)($($_.Id))" }) -join ", ") +
-                "). Stop F5/debug or LiveAIO.exe and rebuild."
-        } else {
-            $lockHint = " (scroll up for ninja/g++ errors; often a locked LiveAIO*.dll from a prior F5 session)"
-        }
-        Fail ("cmake build failed" + $lockHint)
+        Fail $message
         return
     }
 

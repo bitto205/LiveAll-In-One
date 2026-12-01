@@ -13,6 +13,10 @@ if(MSVC)
   target_compile_options(LiveAIOTools PRIVATE /utf-8 /bigobj /W3)
 else()
   target_compile_options(LiveAIOTools PRIVATE -Wall -Wextra)
+  if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # The unoptimized unity object can exceed the standard COFF section limit.
+    target_compile_options(LiveAIOTools PRIVATE -Wa,-mbig-obj)
+  endif()
 endif()
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets Network Concurrent OpenGL)

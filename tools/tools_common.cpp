@@ -24,6 +24,7 @@
 #include <QObject>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPixmap>
 #include <QPointer>
 #include <QPushButton>
 #include <QRadialGradient>
@@ -712,8 +713,16 @@ public:
         pin_->setAccentProgress(progress);
         merge_->setAccent(progress);
         onChromeAccentProgress(progress);
-        updateLeftBoxMask();
-        update();
+        // The ripple only changes the menu, outline and shadow. Invalidating
+        // the interior makes every overlapping tool repaint in large windows.
+        const int side = kShadowW + kBorderW + 2;
+        QRegion border(QRect(0, 0, width(), kTopbarH));
+        if (!demoStrip_) {
+            border += QRect(0, kTopbarH, side, height() - kTopbarH);
+            border += QRect(width() - side, kTopbarH, side, height() - kTopbarH);
+            border += QRect(0, height() - side, width(), side);
+        }
+        update(border);
     }
 
 protected:
@@ -853,9 +862,11 @@ public:
         // 默认缩放时关 AA 降本；护脸编辑等要求同帧高质量时保持开启。
         const bool hq = !resizing_ || wantsHighQualityResizePaint();
         p.setRenderHint(QPainter::Antialiasing, hq);
-        QPainterPath clip;
-        clip.addEllipse(cx - r_, cy - r_, r_ * 2, r_ * 2);
-        p.setClipPath(clip);
+        if (r_ < maxRadius()) {
+            QPainterPath clip;
+            clip.addEllipse(cx - r_, cy - r_, r_ * 2, r_ * 2);
+            p.setClipPath(clip);
+        }
         if (demoStrip_) {
             p.fillRect(kShadowW, kShadowW, width() - 2 * kShadowW, kTopbarH - kShadowW,
                        QColor(C.sidebar));
@@ -1767,6 +1778,35 @@ private:
 };
 
 // 半透明悬浮窗：几何持久化 + 波纹展开动画，供弹幕机/加班机复用。
+class RippleTransferFrame final : public QWidget {
+public:
+    RippleTransferFrame(QPixmap image, QPoint origin, QWidget* parent)
+        : QWidget(parent), image_(std::move(image)), origin_(origin) {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+    }
+
+    void setRadius(qreal radius) {
+        const qreal extent = std::max(radius_, radius) + 2;
+        radius_ = radius;
+        update(QRectF(origin_.x() - extent, origin_.y() - extent, 2 * extent, 2 * extent).toAlignedRect());
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        QPainterPath clip;
+        clip.addEllipse(QPointF(origin_), radius_, radius_);
+        painter.setClipPath(clip);
+        painter.drawPixmap(QPoint{}, image_);
+    }
+
+private:
+    QPixmap image_;
+    QPoint origin_;
+    qreal radius_ = 1;
+};
+
 class RippleOverlayWindow : public QMainWindow {
 public:
     RippleOverlayWindow(const QString& title, const QString& geoKey, QWidget* parent = nullptr)
@@ -1826,36 +1866,40 @@ public:
         if (!root_) return;
         firstShow_ = false;
         anim_->stop();
+        if (reveal) show();
         const qreal radius = root_->maxRadius();
+        root_->setChromeState(true, locked_, false);
+        root_->setRadius(radius);
+
+        // Composite a single frame during the transition instead of changing
+        // the widget mask and repainting the whole live tool tree every tick.
+        const QPointer<RippleOverlayRoot> target(root_);
+        auto* frame = new RippleTransferFrame(root_->grab(), root_->rippleOrigin(), this);
+        frame->setGeometry(root_->geometry());
+        root_->hide();
+        frame->setRadius(reveal ? 1.0 : radius);
+        frame->show();
+        frame->raise();
+
         auto* ripple = new QVariantAnimation(this);
         ripple->setDuration(460);
         ripple->setEasingCurve(QEasingCurve::OutQuart);
         ripple->setStartValue(reveal ? 1.0 : radius);
         ripple->setEndValue(reveal ? radius : 1.0);
-        root_->setChromeState(true, locked_, true);
-        const auto clip = [this](qreal value) {
-            if (!root_) return;
-            const int r = qMax(1, qCeil(value));
-            const auto origin = root_->rippleOrigin();
-            root_->setMask(QRegion(origin.x() - r, origin.y() - r, r * 2, r * 2, QRegion::Ellipse));
-            root_->setRadius(value);
-        };
-        clip(reveal ? 1.0 : radius);
-        QObject::connect(ripple, &QVariantAnimation::valueChanged, this,
-                         [clip](const QVariant& value) { clip(value.toReal()); });
+        QObject::connect(ripple, &QVariantAnimation::valueChanged, frame,
+                         [frame](const QVariant& value) { frame->setRadius(value.toReal()); });
         QObject::connect(ripple, &QVariantAnimation::finished, this,
-                         [this, ripple, reveal, finished = std::move(finished)]() {
+                         [this, ripple, frame, target, reveal, finished = std::move(finished)]() {
             ripple->deleteLater();
+            frame->hide();
+            frame->deleteLater();
             if (!reveal) hide();
-            if (root_) {
-                root_->clearMask();
+            if (target && target == root_) {
+                target->show();
                 syncScreenChrome();
             }
             if (finished) finished();
         });
-        if (reveal) {
-            show();
-        }
         ripple->start();
     }
 
@@ -2085,7 +2129,7 @@ protected:
             || eventType == QByteArrayLiteral("windows_dispatcher_MSG")) {
             auto* msg = static_cast<MSG*>(message);
             if (msg->message == WM_NCHITTEST && result) {
-                if (!root_) {
+                if (!root_ || !root_->isVisible()) {
                     *result = HTTRANSPARENT;
                     return true;
                 }
@@ -2103,7 +2147,7 @@ protected:
                 *result = HTTRANSPARENT;
                 return true;
             }
-            if (msg->message == WM_SETCURSOR && result && root_) {
+            if (msg->message == WM_SETCURSOR && result && root_ && root_->isVisible()) {
                 const QPoint lp = root_->mapFromGlobal(QCursor::pos());
                 if (root_->wantsMouseAt(lp)) {
                     root_->syncHoverCursor(lp);

@@ -40,18 +40,28 @@ function Get-PlayerKind($id) {
         default { return 0 }
     }
 }
+function Select-Session($manager, $preferred) {
+    $current = $manager.GetCurrentSession()
+    $currentKind = if ($current) { Get-PlayerKind $current.SourceAppUserModelId } else { 0 }
+    $matches = $current -and $(if ($preferred) { $currentKind -eq $preferred } else { $currentKind -ne 0 })
+    if ($matches -and $current.GetPlaybackInfo().PlaybackStatus.ToString() -eq 'Playing') { return $current }
+
+    $fallback = $null
+    foreach ($candidate in $manager.GetSessions()) {
+        $kind = Get-PlayerKind $candidate.SourceAppUserModelId
+        if (!$kind -or ($preferred -and $kind -ne $preferred)) { continue }
+        if ($candidate.GetPlaybackInfo().PlaybackStatus.ToString() -eq 'Playing') { return $candidate }
+        if (!$fallback) { $fallback = $candidate }
+    }
+    if ($matches) { return $current }
+    if ($fallback) { return $fallback }
+    if (!$preferred) { return $current }
+}
 $manager = Wait-WinRt $managerTask ($managerType::RequestAsync())
 $owner = [Diagnostics.Process]::GetProcessById($ownerPid)
 while (!$owner.HasExited) {
     try {
-        $session = $manager.GetCurrentSession()
-        if ($preferred -ne 0) {
-            if (!$session -or (Get-PlayerKind $session.SourceAppUserModelId) -ne $preferred) {
-                $session = $manager.GetSessions() | Where-Object {
-                    (Get-PlayerKind $_.SourceAppUserModelId) -eq $preferred
-                } | Select-Object -First 1
-            }
-        }
+        $session = Select-Session $manager $preferred
         $data = @{}
         if ($session) {
             $meta = Wait-WinRt $mediaTask ($session.TryGetMediaPropertiesAsync())
@@ -63,12 +73,17 @@ while (!$owner.HasExited) {
             foreach ($genre in $meta.Genres) {
                 if ($genre -match '^NCM-(\d+)$') { $song = $Matches[1]; $kind = 2; break }
             }
+            $duration = [long][Math]::Max(0, ($timeline.EndTime - $timeline.StartTime).TotalMilliseconds)
+            $position = [long]($timeline.Position - $timeline.StartTime).TotalMilliseconds
+            $stamp = ([DateTimeOffset]$timeline.LastUpdatedTime).ToUnixTimeMilliseconds()
+            if ($stamp -le 0 -or $position -lt 0 -or ($duration -gt 0 -and $position -gt $duration + 1000)) {
+                $position = -1
+                $stamp = 0
+            }
             $data = @{
                 id = $id; player = $kind; song = $song; title = $meta.Title; artist = $meta.Artist; album = $meta.AlbumTitle
                 playing = ($state.PlaybackStatus.ToString() -eq 'Playing')
-                position = [long]$timeline.Position.TotalMilliseconds
-                duration = [long]($timeline.EndTime - $timeline.StartTime).TotalMilliseconds
-                stamp = ([DateTimeOffset]$timeline.LastUpdatedTime).ToUnixTimeMilliseconds()
+                position = $position; duration = $duration; stamp = $stamp
             }
         }
         [Console]::WriteLine(($data | ConvertTo-Json -Compress))

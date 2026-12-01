@@ -1,13 +1,16 @@
 #include <QColorDialog>
 #include <QFileDialog>
-#include <QFontComboBox>
+#include <QFontDatabase>
 #include <QFontMetricsF>
 
 #include "lyrics_timing.h"
 #include "lyrics_sources.cpp"
 #include "lyrics_media.cpp"
+#include "lyrics_netease_direct.cpp"
 
 namespace liveaio::tools::lyrics {
+
+static constexpr int kNetEaseDirectOption = 4;
 
 struct Appearance {
     QString font = QApplication::font().family();
@@ -15,7 +18,8 @@ struct Appearance {
     QColor text = QColor(QStringLiteral("#FFFFFF"));
     QColor translation = QColor(QStringLiteral("#E0E0E0"));
     int skin = 0;
-    Player player = Player::Auto;
+    Player player = Player::NetEase;
+    bool directNetEase = true;
     int offset = 0;
     bool showTranslation = true;
 };
@@ -30,10 +34,35 @@ static Appearance loadAppearance() {
         if (color.isValid()) *target = color;
     }
     style.skin = qBound(0, saved.value("skin").toInt(), 1);
-    style.player = static_cast<Player>(qBound(0, saved.value("player").toInt(), 3));
+    bool validPlayer = false;
+    const int savedPlayer = saved.value("player").toInt(&validPlayer);
+    const int player = validPlayer && savedPlayer >= 0 && savedPlayer <= kNetEaseDirectOption
+        ? savedPlayer : kNetEaseDirectOption;
+    style.directNetEase = player == kNetEaseDirectOption;
+    style.player = style.directNetEase ? Player::NetEase : static_cast<Player>(player);
     style.offset = qBound(-60000, saved.value("offset").toInt(), 60000);
     style.showTranslation = saved.value("show_translation", true).toBool();
     return style;
+}
+
+static void resolveNetEaseTrack(Track& track) {
+    if (track.player != Player::NetEase || !track.neteaseId.isEmpty() || track.artist.isEmpty()) return;
+    QJsonObject exact;
+    QString exactId;
+    for (const auto& row : readNetEaseQueue()) {
+        const auto song = row.toObject().value("track").toObject();
+        if (normalized(song.value("name").toString()) != normalized(track.title)
+            || normalized(artistNames(song.value("artists").toArray())) != normalized(track.artist)) continue;
+        const auto id = fieldId(song.value("id"));
+        if (id.isEmpty()) continue;
+        if (!exactId.isEmpty() && id != exactId) return;
+        exact = song;
+        exactId = id;
+    }
+    if (exactId.isEmpty()) return;
+    track.neteaseId = exactId;
+    if (track.duration <= 0) track.duration = exact.value("duration").toInteger();
+    if (track.album.isEmpty()) track.album = exact.value("album").toObject().value("name").toString();
 }
 
 class LyricsCanvas final : public QWidget {
@@ -47,6 +76,7 @@ public:
     LyricsData data;
     QString status;
     qint64 time = 0;
+    bool previewFirstLine = false;
 
 protected:
     void paintEvent(QPaintEvent*) override {
@@ -54,7 +84,13 @@ protected:
         painter.setRenderHint(QPainter::Antialiasing);
         const auto space = QRectF(rect()).adjusted(12, 4, -12, -4);
         if (space.isEmpty()) return;
-        const auto index = lineAt(data.main, time);
+        auto index = lineAt(data.main, time);
+        if (previewFirstLine && (index < 0 || (index == 0 && data.main.at(index).text.isEmpty()))) {
+            const auto first = std::find_if(data.main.cbegin(), data.main.cend(), [](const auto& line) {
+                return !line.text.isEmpty();
+            });
+            if (first != data.main.cend()) index = first - data.main.cbegin();
+        }
         if (index < 0) {
             drawLine(painter, space, status, {}, appearance.text, 0, false);
             return;
@@ -68,7 +104,7 @@ protected:
             mainArea.setHeight(space.height() * 0.64);
             subArea.setTop(mainArea.bottom());
         }
-        drawLine(painter, mainArea, line.text, line.words, appearance.text, qMax<qint64>(1, end - line.start), true);
+        drawLine(painter, mainArea, line.text, line.words, appearance.text, qMax<qint64>(1, end - line.start), true, line.start);
         if (subArea == mainArea) return;
         // Separate timestamp tracks can differ slightly around a line boundary.
         const auto translated = lineAt(data.translation, line.start + 600);
@@ -79,7 +115,7 @@ protected:
 
 private:
     void drawLine(QPainter& painter, const QRectF& area, const QString& text,
-                  const QVector<LyricWord>& words, const QColor& color, qint64 span, bool filled) const {
+                  const QVector<LyricWord>& words, const QColor& color, qint64 span, bool filled, qint64 start = 0) const {
         if (text.isEmpty() || area.height() < 8 || area.width() < 8) return;
         QFont font(appearance.font);
         font.setWeight(filled ? QFont::Bold : QFont::Medium);
@@ -109,8 +145,7 @@ private:
         if (filled) {
             qreal reveal = 0.0;
             if (words.isEmpty()) {
-                const auto index = lineAt(data.main, time);
-                const auto elapsed = time - data.main.at(index).start;
+                const auto elapsed = time - start;
                 reveal = width * qBound<qreal>(0, qreal(elapsed) / span, 1);
             } else {
                 qsizetype prior = 0;
@@ -151,8 +186,9 @@ protected:
 class LyricsRuntime final : public ToolRuntimeBase {
 public:
     LyricsRuntime(QObject* parent, std::function<void()> closed)
-        : ToolRuntimeBase(parent), closed_(std::move(closed)), media_(this), lookup_(this), appearance_(loadAppearance()) {
+        : ToolRuntimeBase(parent), closed_(std::move(closed)), media_(this), direct_(this), lookup_(this), appearance_(loadAppearance()) {
         media_.onFrame = [this](const auto& frame) { receive(frame); };
+        direct_.onFrame = [this](const auto& frame) { receive(frame); };
         media_.onFailure = [this]() { setStatus(QStringLiteral("无法读取 Windows 媒体会话")); };
         timer_.setInterval(33);
         QObject::connect(&timer_, &QTimer::timeout, this, [this]() {
@@ -164,20 +200,20 @@ public:
     bool isOverlayActive() const override { return OverlayHostService::instance().isToolActive(OverlayToolId::Lyrics); }
     const Appearance& appearance() const { return appearance_; }
     QString status() const { return status_; }
-    bool canAlignManually() const { return !trackKey_.isEmpty() && !timeline_; }
+    bool canAlignManually() const { return !appearance_.directNetEase && !trackKey_.isEmpty() && !timeline_; }
 
     void applyAppearance(const Appearance& value) {
-        const bool playerChanged = appearance_.player != value.player;
+        const bool playerChanged = appearance_.player != value.player || appearance_.directNetEase != value.directNetEase;
         appearance_ = value;
         writeConfigValue(QStringLiteral("lyrics_options"), QVariantMap{
             {"font", value.font}, {"fill", value.fill.name()}, {"text", value.text.name()},
-            {"translation", value.translation.name()}, {"skin", value.skin}, {"player", int(value.player)},
+            {"translation", value.translation.name()}, {"skin", value.skin}, {"player", value.directNetEase ? kNetEaseDirectOption : int(value.player)},
             {"offset", value.offset}, {"show_translation", value.showTranslation}});
         if (!root_) return;
         root_->canvas->appearance = value;
         if (playerChanged) {
             resetTrack();
-            media_.start(appearance_.player);
+            startPlaybackSource();
         }
         repaintLyrics();
     }
@@ -194,11 +230,12 @@ public:
             timer_.stop();
             lookup_.cancel();
             media_.stop();
+            direct_.stop();
             setStatus(QStringLiteral("悬浮窗已关闭"));
             if (closed_) closed_();
         });
         timer_.start();
-        media_.start(appearance_.player);
+        startPlaybackSource();
     }
 
     bool importLrc(const QString& path, bool translation) {
@@ -229,6 +266,16 @@ public:
     }
 
 private:
+    void startPlaybackSource() {
+        if (appearance_.directNetEase) {
+            media_.stop();
+            direct_.start();
+        } else {
+            direct_.stop();
+            media_.start(appearance_.player);
+        }
+    }
+
     void resetTrack() {
         lookup_.cancel();
         track_ = {};
@@ -236,14 +283,16 @@ private:
         playing_ = false;
         searching_ = false;
         lastPosition_ = -1;
+        lastSampleStamp_ = 0;
         timeline_ = false;
         anchor_ = 0;
         clock_.start();
         remote_ = {};
         setStatus(!local_.main.isEmpty() ? QStringLiteral("本地 LRC · 等待音乐播放器")
-            : appearance_.player == Player::NetEase ? QStringLiteral("等待网易云音乐 · 需要系统媒体控件或 InfLink-rs")
+            : appearance_.directNetEase ? QStringLiteral("等待网易云音乐")
+            : appearance_.player == Player::NetEase ? QStringLiteral("等待网易云音乐 · 请在播放器设置中开启 SMTC")
             : appearance_.player == Player::Auto ? QStringLiteral("等待音乐播放器")
-            : QStringLiteral("等待%1 · 请开启播放器的系统播放控件").arg(playerName(appearance_.player)));
+            : QStringLiteral("等待%1 · 请在播放器设置中开启 SMTC").arg(playerName(appearance_.player)));
         repaintData();
     }
 
@@ -254,6 +303,10 @@ private:
         const auto title = frame.value("title").toString().trimmed();
         if (title.isEmpty()) {
             if (!trackKey_.isEmpty()) resetTrack();
+            if (appearance_.directNetEase) {
+                const auto status = frame.value("status").toString();
+                setStatus(status.isEmpty() ? QStringLiteral("等待网易云音乐") : status);
+            }
             return;
         }
         Track next{title, frame.value("artist").toString(), frame.value("album").toString(),
@@ -261,11 +314,13 @@ private:
                    static_cast<Player>(qBound(0, frame.value("player").toInt(), 3))};
         const auto key = QStringList{frame.value("id").toString(), next.title, next.artist, next.album, next.neteaseId}.join(QChar(0x1f));
         const bool changed = trackKey_ != key;
-        const bool playing = frame.value("playing").toBool();
-        const auto reported = frame.value("position").toInteger();
+        const auto reported = frame.value("position").toInteger(-1);
         const auto stamp = frame.value("stamp").toInteger();
-        const bool timeline = stamp > 0 && (next.duration > 0 || reported > 0);
-        if (changed || playing != playing_ || (timeline && (!timeline_ || reported != lastPosition_))) {
+        const bool directSample = frame.value("direct").toBool();
+        const bool timeline = stamp > 0 && reported >= 0 && (directSample || next.duration > 0 || reported > 0);
+        const bool playing = frame.value("playing").toBool() && (!directSample || timeline);
+        if (changed || playing != playing_ || (timeline && (!timeline_ || reported != lastPosition_
+            || (directSample && stamp != lastSampleStamp_)))) {
             const auto age = playing ? std::clamp<qint64>(QDateTime::currentMSecsSinceEpoch() - stamp, 0, 5000) : 0;
             anchor_ = timeline ? qMax<qint64>(0, reported) + age : (changed ? 0 : position());
             clock_.start();
@@ -273,10 +328,14 @@ private:
         playing_ = playing;
         timeline_ = timeline;
         lastPosition_ = reported;
-        track_ = std::move(next);
+        lastSampleStamp_ = stamp;
         if (changed) {
+            resolveNetEaseTrack(next);
+            track_ = std::move(next);
             trackKey_ = key;
             findLyrics();
+        } else if (next.duration > 0) {
+            track_.duration = next.duration;
         }
         updateStatus();
         repaintLyrics();
@@ -303,7 +362,8 @@ private:
         const auto source = local_.main.isEmpty() ? remote_.source : local_.source;
         setStatus(QStringLiteral("%1 · %2%3").arg(track_.title,
             searching_ ? QStringLiteral("正在匹配歌词") : (source.isEmpty() ? QStringLiteral("未找到同步歌词") : source),
-            timeline_ ? QString() : QStringLiteral(" · 播放器未提供进度")));
+            appearance_.directNetEase ? (timeline_ ? QStringLiteral(" · 直连进度") : QStringLiteral(" · 等待播放进度"))
+                : (timeline_ ? QString() : QStringLiteral(" · 无进度，使用估算同步"))));
     }
 
     void setStatus(const QString& text) {
@@ -325,11 +385,13 @@ private:
     void repaintLyrics() {
         if (!root_) return;
         root_->canvas->time = position() + appearance_.offset;
+        root_->canvas->previewFirstLine = !timeline_;
         root_->canvas->update();
     }
 
     std::function<void()> closed_;
     MediaSessionReader media_;
+    NetEaseDirectReader direct_;
     LyricsLookup lookup_;
     Appearance appearance_;
     LyricsRoot* root_ = nullptr;
@@ -342,73 +404,100 @@ private:
     LyricsData remote_;
     qint64 anchor_ = 0;
     qint64 lastPosition_ = -1;
+    qint64 lastSampleStamp_ = 0;
     bool playing_ = false;
     bool timeline_ = false;
     bool searching_ = false;
 };
 
-class LyricsPanel final : public ToolWindowBase {
+class LyricsPanel final : public TabbedToolWindow {
 public:
     LyricsPanel(CoreClient* core, LyricsRuntime* runtime)
-        : ToolWindowBase(core), runtime_(runtime), style_(runtime->appearance()) {
+        : TabbedToolWindow(core, {QStringLiteral("悬浮窗"), QStringLiteral("外观")}),
+          runtime_(runtime), style_(runtime->appearance()) {
         setWindowTitle(QStringLiteral("歌词设置"));
-        resize(540, 420);
-        auto* root = new QWidget(this);
-        root->setObjectName(QStringLiteral("ToolRoot"));
-        setCentralWidget(root);
-        auto* layout = new QVBoxLayout(root);
-        layout->setContentsMargins(18, 18, 18, 18);
+        resize(560, 470);
+        auto* playback = new QWidget;
+        auto* look = new QWidget;
+        addTabPage(scrollPage(playback));
+        addTabPage(scrollPage(look));
+        auto* layout = pageLayout(playback);
+        auto* lookLayout = pageLayout(look);
         auto* open = makeButton(QStringLiteral("打开悬浮窗"));
-        auto* status = new QLabel(root);
+        auto* status = new QLabel(playback);
+        status->setObjectName(QStringLiteral("ToolTip"));
         status->setWordWrap(true);
-        layout->addWidget(open);
-        layout->addWidget(status);
+        auto* windowCard = sectionCard(QStringLiteral("悬浮歌词"), {{QStringLiteral("悬浮窗"), open}}, playback);
+        windowCard->layout()->addWidget(status);
+        layout->addWidget(windowCard);
 
-        auto* font = new QFontComboBox(root);
-        font->setCurrentFont(QFont(style_.font));
+        auto* font = new liveaio::util::ThemedComboBox(look);
+        font->setObjectName(QStringLiteral("LyricsFontPicker"));
+        auto families = QFontDatabase::families();
+        if (!families.contains(style_.font)) families.prepend(style_.font);
+        font->addItems(families);
+        font->setCurrentText(style_.font);
         const QStringList skins{QStringLiteral("填充"), QStringLiteral("描边填充")};
-        auto* skin = new liveaio::util::ThemedComboBox(root);
+        auto* skin = new liveaio::util::ThemedComboBox(look);
         skin->addItems(skins);
         skin->setCurrentText(skins.at(style_.skin));
-        const QStringList players{playerName(Player::Auto), playerName(Player::QQ), playerName(Player::NetEase), playerName(Player::Kugou)};
-        auto* player = new liveaio::util::ThemedComboBox(root);
+        const QStringList players{playerName(Player::Auto), playerName(Player::QQ), playerName(Player::NetEase),
+                                  playerName(Player::Kugou), QStringLiteral("网易云直连")};
+        auto* player = new liveaio::util::ThemedComboBox(playback);
         player->addItems(players);
-        player->setCurrentText(playerName(style_.player));
-        auto* offset = new liveaio::util::ThemedSpinBox(root);
+        player->setCurrentText(style_.directNetEase ? players.last() : playerName(style_.player));
+        for (auto* combo : {font, skin, player}) combo->setMinimumWidth(210);
+        auto* offset = new liveaio::util::ThemedSpinBox(playback);
         offset->setRange(-60000, 60000);
         offset->setSingleStep(100);
         offset->setSuffix(QStringLiteral(" ms"));
         offset->setValue(style_.offset);
-        auto* translation = new QCheckBox(QStringLiteral("显示独立翻译行"), root);
+        auto* translation = makeButton(style_.showTranslation ? QStringLiteral("已显示") : QStringLiteral("已隐藏"));
+        translation->setCheckable(true);
         translation->setChecked(style_.showTranslation);
+        auto* playbackCard = sectionCard(QStringLiteral("播放与同步"), {
+            {QStringLiteral("播放器"), player}, {QStringLiteral("歌词偏移"), offset}}, playback);
+        auto* smtcHint = new QLabel(QStringLiteral("使用 QQ 音乐或酷狗音乐时，请先在播放器设置中开启系统媒体传输控件（SMTC）。"), playbackCard);
+        smtcHint->setObjectName(QStringLiteral("ToolTip"));
+        smtcHint->setWordWrap(true);
+        smtcHint->setVisible(!style_.directNetEase);
+        playbackCard->layout()->addWidget(smtcHint);
+        layout->addWidget(playbackCard);
+        lookLayout->addWidget(sectionCard(QStringLiteral("皮肤和字体"), {
+            {QStringLiteral("皮肤"), skin}, {QStringLiteral("本机字体"), font}}, look));
+        lookLayout->addWidget(sectionCard(QStringLiteral("着色和翻译"), {
+            {QStringLiteral("主歌词颜色"), colorButton(&Appearance::text)},
+            {QStringLiteral("进度填色"), colorButton(&Appearance::fill)},
+            {QStringLiteral("译文颜色"), colorButton(&Appearance::translation)},
+            {QStringLiteral("显示独立译文"), translation}}, look));
 
-        auto* form = new QFormLayout;
-        form->addRow(QStringLiteral("播放器"), player);
-        form->addRow(QStringLiteral("本机字体"), font);
-        form->addRow(QStringLiteral("皮肤"), skin);
-        form->addRow(QStringLiteral("歌词偏移"), offset);
-        form->addRow(QStringLiteral("主歌词颜色"), colorButton(&Appearance::text));
-        form->addRow(QStringLiteral("进度填色"), colorButton(&Appearance::fill));
-        form->addRow(QStringLiteral("翻译颜色"), colorButton(&Appearance::translation));
-        form->addRow(translation);
-        layout->addLayout(form);
-        auto* files = new QHBoxLayout;
         auto* importMain = makeButton(QStringLiteral("导入歌词"));
         auto* importTranslation = makeButton(QStringLiteral("导入翻译"));
         auto* clear = makeButton(QStringLiteral("恢复在线匹配"));
         auto* align = makeButton(QStringLiteral("从头对齐"));
-        for (auto* button : {importMain, importTranslation, clear, align}) files->addWidget(button);
-        layout->addLayout(files);
+        layout->addWidget(sectionCard(QStringLiteral("歌词来源"), {
+            {QStringLiteral("本地原文"), importMain}, {QStringLiteral("本地译文"), importTranslation},
+            {QStringLiteral("在线歌词"), clear}, {QStringLiteral("估算同步"), align}}, playback));
         layout->addStretch();
+        lookLayout->addStretch();
+        switchTab(0);
 
         QObject::connect(open, &QPushButton::clicked, this, [this]() { runtime_->toggleOverlay(); });
-        QObject::connect(font, &QFontComboBox::currentFontChanged, this, [this](const QFont& value) {
-            style_.font = value.family(); apply();
-        });
+        font->setOnChange([this](const QString& value) { style_.font = value; apply(); });
         skin->setOnChange([this, skins](const QString& value) { style_.skin = int(skins.indexOf(value)); apply(); });
-        player->setOnChange([this, players](const QString& value) { style_.player = static_cast<Player>(players.indexOf(value)); apply(); });
+        player->setOnChange([this, players, smtcHint](const QString& value) {
+            const auto index = players.indexOf(value);
+            style_.directNetEase = index == kNetEaseDirectOption;
+            style_.player = style_.directNetEase ? Player::NetEase : static_cast<Player>(index);
+            smtcHint->setVisible(!style_.directNetEase);
+            apply();
+        });
         QObject::connect(offset, &QSpinBox::valueChanged, this, [this](int value) { style_.offset = value; apply(); });
-        QObject::connect(translation, &QCheckBox::toggled, this, [this](bool on) { style_.showTranslation = on; apply(); });
+        QObject::connect(translation, &QPushButton::toggled, this, [this, translation](bool on) {
+            translation->setText(on ? QStringLiteral("已显示") : QStringLiteral("已隐藏"));
+            style_.showTranslation = on;
+            apply();
+        });
         QObject::connect(importMain, &QPushButton::clicked, this, [this]() { importFile(false); });
         QObject::connect(importTranslation, &QPushButton::clicked, this, [this]() { importFile(true); });
         QObject::connect(clear, &QPushButton::clicked, this, [this]() { info_.clear(); runtime_->clearLocal(); });
@@ -431,6 +520,13 @@ public:
     void onCorePacket(const QJsonObject&) override {}
 
 private:
+    static QVBoxLayout* pageLayout(QWidget* page) {
+        auto* layout = new QVBoxLayout(page);
+        layout->setContentsMargins(24, 20, 24, 20);
+        layout->setSpacing(16);
+        return layout;
+    }
+
     liveaio::util::ChromeButton* makeButton(const QString& text) {
         return new liveaio::util::ChromeButton(text, centralWidget(), liveaio::util::kControlH,
                                                liveaio::util::ControlVariant::Outlined);
@@ -439,8 +535,12 @@ private:
     QWidget* colorButton(QColor Appearance::* member) {
         auto* button = makeButton((style_.*member).name(QColor::HexRgb).toUpper());
         QObject::connect(button, &QPushButton::clicked, this, [this, button, member]() {
-            const auto picked = QColorDialog::getColor(style_.*member, this, QStringLiteral("选择颜色"), QColorDialog::DontUseNativeDialog);
-            if (!picked.isValid()) return;
+            QColorDialog dialog(style_.*member, this);
+            dialog.setWindowTitle(QStringLiteral("选择颜色"));
+            dialog.setOption(QColorDialog::DontUseNativeDialog);
+            applyDialogTheme(dialog);
+            if (dialog.exec() != QDialog::Accepted) return;
+            const auto picked = dialog.selectedColor();
             style_.*member = picked;
             button->setText(picked.name().toUpper());
             apply();
@@ -450,10 +550,32 @@ private:
 
     void apply() { info_.clear(); runtime_->applyAppearance(style_); }
 
+    static void applyDialogTheme(QDialog& dialog) {
+        const auto& colors = theme();
+        auto palette = dialog.palette();
+        palette.setColor(QPalette::Window, QColor(colors.bg));
+        palette.setColor(QPalette::Base, QColor(colors.card));
+        palette.setColor(QPalette::Button, QColor(colors.card));
+        palette.setColor(QPalette::Text, QColor(colors.text));
+        palette.setColor(QPalette::WindowText, QColor(colors.text));
+        palette.setColor(QPalette::ButtonText, QColor(colors.text));
+        palette.setColor(QPalette::Highlight, QColor(colors.hover));
+        palette.setColor(QPalette::HighlightedText, QColor(colors.text));
+        dialog.setPalette(palette);
+        dialog.setStyleSheet(liveaio::util::toolQss() + QStringLiteral(
+            "QDialog { background: %1; } QAbstractItemView { background: %2; }"
+            "QAbstractItemView::item:selected { background: %3; color: %4; }")
+            .arg(colors.bg, colors.card, colors.hover, colors.text));
+    }
+
     void importFile(bool translation) {
-        const auto path = QFileDialog::getOpenFileName(this, translation ? QStringLiteral("导入翻译") : QStringLiteral("导入歌词"),
-                                                       QString(), QStringLiteral("LRC (*.lrc)"));
-        if (path.isEmpty()) return;
+        QFileDialog dialog(this, translation ? QStringLiteral("导入翻译") : QStringLiteral("导入歌词"),
+                           QString(), QStringLiteral("LRC (*.lrc)"));
+        dialog.setOption(QFileDialog::DontUseNativeDialog);
+        dialog.setFileMode(QFileDialog::ExistingFile);
+        applyDialogTheme(dialog);
+        if (dialog.exec() != QDialog::Accepted || dialog.selectedFiles().isEmpty()) return;
+        const auto path = dialog.selectedFiles().first();
         info_ = runtime_->importLrc(path, translation) ? QStringLiteral("已导入本地 LRC") : QStringLiteral("LRC 中没有可用的时间戳");
     }
 
