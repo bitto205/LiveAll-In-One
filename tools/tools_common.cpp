@@ -2391,6 +2391,7 @@ public:
     void closeBigScreen(const QString& id);
     bool editBigScreen(const QString& id, const QString& action,
                        const std::function<bool(const QString&)>& openTool);
+    void refreshScreenComponentMinimum(OverlayToolId tool);
     QVariantList bigScreenOverview() const;
     bool isBigScreenOpen(const QString& id) const { return screens_.contains(id); }
     int bigScreenState(const QString& id) const;

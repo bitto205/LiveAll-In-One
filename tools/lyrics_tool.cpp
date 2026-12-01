@@ -11,9 +11,12 @@
 namespace liveaio::tools::lyrics {
 
 static constexpr int kNetEaseDirectOption = 4;
+static constexpr int kMinFontPixels = 12;
+static constexpr int kMaxFontPixels = 96;
 
 struct Appearance {
     QString font = QApplication::font().family();
+    int fontPixels = 28;
     QColor fill = QColor(QStringLiteral("#FFD15C"));
     QColor text = QColor(QStringLiteral("#FFFFFF"));
     QColor translation = QColor(QStringLiteral("#E0E0E0"));
@@ -28,6 +31,9 @@ static Appearance loadAppearance() {
     Appearance style;
     const auto saved = configValue(QStringLiteral("lyrics_options")).toMap();
     style.font = saved.value("font", style.font).toString();
+    bool validSize = false;
+    const int fontPixels = saved.value("font_size").toInt(&validSize);
+    if (validSize) style.fontPixels = qBound(kMinFontPixels, fontPixels, kMaxFontPixels);
     for (auto [key, target] : {std::pair<const char*, QColor*>{"fill", &style.fill},
                                {"text", &style.text}, {"translation", &style.translation}}) {
         const QColor color(saved.value(QString::fromLatin1(key)).toString());
@@ -78,11 +84,19 @@ public:
     qint64 time = 0;
     bool previewFirstLine = false;
 
+    QSize minimumSizeHint() const override {
+        const QFontMetricsF metrics(lyricFont(true), this);
+        const auto hanWidth = metrics.horizontalAdvance(QStringLiteral("天地玄黄宇宙洪荒日月星"));
+        return {qCeil(hanWidth) + 2 * kHorizontalPadding,
+                qCeil(3 * metrics.height()) + 2 * verticalPadding()};
+    }
+
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
-        const auto space = QRectF(rect()).adjusted(12, 4, -12, -4);
+        const int yPad = verticalPadding();
+        const auto space = QRectF(rect()).adjusted(kHorizontalPadding, yPad, -kHorizontalPadding, -yPad);
         if (space.isEmpty()) return;
         auto index = lineAt(data.main, time);
         if (previewFirstLine && (index < 0 || (index == 0 && data.main.at(index).text.isEmpty()))) {
@@ -92,78 +106,116 @@ protected:
             if (first != data.main.cend()) index = first - data.main.cbegin();
         }
         if (index < 0) {
-            drawLine(painter, space, status, {}, appearance.text, 0, false);
+            painter.setFont(lyricFont(false));
+            const int flags = Qt::AlignCenter | Qt::TextWordWrap;
+            painter.setPen(QColor(0, 0, 0, 190));
+            painter.drawText(space.translated(1, 2), flags, status);
+            painter.setPen(appearance.text);
+            painter.drawText(space, flags, status);
             return;
         }
         const auto& line = data.main.at(index);
         if (line.text.isEmpty()) return;
         const auto end = index + 1 < data.main.size() ? data.main.at(index + 1).start : line.start + 5000;
-        QRectF mainArea = space;
-        QRectF subArea = space;
-        if (appearance.showTranslation && !data.translation.isEmpty()) {
-            mainArea.setHeight(space.height() * 0.64);
-            subArea.setTop(mainArea.bottom());
-        }
-        drawLine(painter, mainArea, line.text, line.words, appearance.text, qMax<qint64>(1, end - line.start), true, line.start);
-        if (subArea == mainArea) return;
         // Separate timestamp tracks can differ slightly around a line boundary.
-        const auto translated = lineAt(data.translation, line.start + 600);
-        if (translated >= 0 && qAbs(data.translation.at(translated).start - line.start) <= 1500) {
-            drawLine(painter, subArea, data.translation.at(translated).text, {}, appearance.translation, 0, false);
+        const auto translated = appearance.showTranslation ? lineAt(data.translation, line.start + 600) : -1;
+        QString translation;
+        if (translated >= 0 && qAbs(data.translation.at(translated).start - line.start) <= 1500)
+            translation = data.translation.at(translated).text;
+
+        const qreal mainHeight = QFontMetricsF(lyricFont(true), this).height();
+        const qreal subHeight = translation.isEmpty() ? 0 : QFontMetricsF(lyricFont(false), this).height();
+        const qreal gap = translation.isEmpty() ? 0 : 6;
+        const qreal top = space.center().y() - (mainHeight + gap + subHeight) / 2;
+        const auto span = qMax<qint64>(1, end - line.start);
+        const qreal fraction = std::clamp(qreal(time - line.start) / span, 0.0, 1.0);
+        const QRectF mainArea(space.left(), top, space.width(), mainHeight);
+        drawLine(painter, mainArea, line.text, line.words, appearance.text, fraction, true);
+        if (!translation.isEmpty()) {
+            const QRectF subArea(space.left(), mainArea.bottom() + gap, space.width(), subHeight);
+            drawLine(painter, subArea, translation, {}, appearance.translation, fraction, false);
         }
     }
 
 private:
-    void drawLine(QPainter& painter, const QRectF& area, const QString& text,
-                  const QVector<LyricWord>& words, const QColor& color, qint64 span, bool filled, qint64 start = 0) const {
-        if (text.isEmpty() || area.height() < 8 || area.width() < 8) return;
+    static constexpr int kHorizontalPadding = 12;
+
+    int verticalPadding() const { return qRound(logicalDpiY() * 0.5 / 2.54); }
+
+    QFont lyricFont(bool main) const {
         QFont font(appearance.font);
-        font.setWeight(filled ? QFont::Bold : QFont::Medium);
-        font.setPixelSize(qBound(8, qRound(area.height() * 0.73), filled ? 180 : 88));
-        auto metrics = QFontMetricsF(font);
-        const auto available = area.width() - 8;
-        const auto advance = metrics.horizontalAdvance(text);
-        if (advance > available) {
-            font.setPixelSize(qMax(8, int(font.pixelSize() * available / advance)));
-            metrics = QFontMetricsF(font);
+        font.setWeight(main ? QFont::Bold : QFont::Medium);
+        font.setPixelSize(main ? appearance.fontPixels : qRound(appearance.fontPixels * 0.72));
+        return font;
+    }
+
+    struct LineShape {
+        QString text;
+        QFont font;
+        QPainterPath path;
+        qreal width = 0;
+    };
+
+    void drawLine(QPainter& painter, const QRectF& area, const QString& text,
+                  const QVector<LyricWord>& words, const QColor& color, qreal fraction, bool filled) {
+        if (text.isEmpty() || area.height() < 8 || area.width() < 8) return;
+        const auto font = lyricFont(filled);
+        const QFontMetricsF metrics(font, this);
+        auto& shape = filled ? mainShape_ : subShape_;
+        if (shape.text != text || shape.font != font) {
+            shape = {text, font, {}, metrics.horizontalAdvance(text)};
+            shape.path.addText(QPointF{}, font, text);
         }
-        const qreal width = metrics.horizontalAdvance(text);
-        const qreal x = area.center().x() - width / 2;
+        qreal progress = shape.width * fraction;
+        if (!words.isEmpty()) {
+            progress = 0;
+            qsizetype previousEnd = 0;
+            for (auto word = words.cbegin(); word != words.cend() && time >= word->start; ++word) {
+                const auto next = std::next(word);
+                if (next != words.cend() && time >= word->end && time >= next->start) {
+                    previousEnd = word->textEnd;
+                    continue;
+                }
+                const auto before = metrics.horizontalAdvance(text, int(previousEnd));
+                const auto after = metrics.horizontalAdvance(text, int(word->textEnd));
+                const qreal wordProgress = std::clamp(qreal(time - word->start) /
+                    qMax<qint64>(1, word->end - word->start), 0.0, 1.0);
+                progress = before + (after - before) * wordProgress;
+                break;
+            }
+        }
+
+        const auto overflow = shape.width - area.width();
+        // Keep the sung position in view after it reaches the right half.
+        const qreal x = overflow > 0
+            ? area.left() - std::clamp(progress - area.width() * 0.6, 0.0, overflow)
+            : area.center().x() - shape.width / 2;
         const qreal y = area.center().y() + (metrics.ascent() - metrics.descent()) / 2;
-        QPainterPath shape;
-        shape.addText(QPointF(x, y), font, text);
 
         painter.save();
-        painter.setClipRect(area);
+        // Preserve the stroke above and below the glyphs while clipping
+        // horizontal overflow to the lyric viewport.
+        painter.setClipRect(QRectF(area.left(), 0, area.width(), height()));
+        painter.translate(x, y);
         if (appearance.skin == 1) {
-            painter.strokePath(shape, QPen(QColor(20, 20, 24, 230), qMax(2.0, font.pixelSize() * 0.12),
-                                           Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter.strokePath(shape.path, QPen(QColor(20, 20, 24, 230), qMax(2.0, font.pixelSize() * 0.12),
+                                                Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         } else {
-            painter.fillPath(shape.translated(1.0, 2.0), QColor(0, 0, 0, 190));
+            painter.translate(1, 2);
+            painter.fillPath(shape.path, QColor(0, 0, 0, 190));
+            painter.translate(-1, -2);
         }
-        painter.fillPath(shape, color);
+        painter.fillPath(shape.path, color);
         if (filled) {
-            qreal reveal = 0.0;
-            if (words.isEmpty()) {
-                const auto elapsed = time - start;
-                reveal = width * qBound<qreal>(0, qreal(elapsed) / span, 1);
-            } else {
-                qsizetype prior = 0;
-                for (const auto& word : words) {
-                    if (time < word.start) break;
-                    const auto before = metrics.horizontalAdvance(text.left(prior));
-                    const auto after = metrics.horizontalAdvance(text.left(word.textEnd));
-                    const auto progress = qBound<qreal>(0, qreal(time - word.start) / qMax<qint64>(1, word.end - word.start), 1);
-                    reveal = before + (after - before) * progress;
-                    prior = word.textEnd;
-                    if (time < word.end) break;
-                }
-            }
-            painter.setClipRect(QRectF(area.left(), area.top(), qMax<qreal>(0, x + reveal - area.left()), area.height()), Qt::IntersectClip);
-            painter.fillPath(shape, appearance.fill);
+            painter.setClipRect(QRectF(area.left() - x, -y, qMax<qreal>(0, x + progress - area.left()), height()),
+                                Qt::IntersectClip);
+            painter.fillPath(shape.path, appearance.fill);
         }
         painter.restore();
     }
+
+    LineShape mainShape_;
+    LineShape subShape_;
 };
 
 class LyricsRoot final : public RippleOverlayRoot {
@@ -175,6 +227,10 @@ public:
     }
 
     qreal componentAspect() const override { return 4.0; }
+    QSize componentMinimumSize() const override { return canvas->minimumSizeHint(); }
+    QSize minimumWindowSize() const {
+        return QRect(QPoint{}, componentMinimumSize()).marginsAdded(innerFrameMargins()).size();
+    }
     LyricsCanvas* canvas = nullptr;
 
 protected:
@@ -204,13 +260,25 @@ public:
 
     void applyAppearance(const Appearance& value) {
         const bool playerChanged = appearance_.player != value.player || appearance_.directNetEase != value.directNetEase;
+        const bool fontChanged = appearance_.font != value.font || appearance_.fontPixels != value.fontPixels;
         appearance_ = value;
         writeConfigValue(QStringLiteral("lyrics_options"), QVariantMap{
-            {"font", value.font}, {"fill", value.fill.name()}, {"text", value.text.name()},
+            {"font", value.font}, {"font_size", value.fontPixels}, {"fill", value.fill.name()}, {"text", value.text.name()},
             {"translation", value.translation.name()}, {"skin", value.skin}, {"player", value.directNetEase ? kNetEaseDirectOption : int(value.player)},
             {"offset", value.offset}, {"show_translation", value.showTranslation}});
         if (!root_) return;
         root_->canvas->appearance = value;
+        if (fontChanged) {
+            auto& host = OverlayHostService::instance();
+            if (root_->isEmbedded()) {
+                host.refreshScreenComponentMinimum(OverlayToolId::Lyrics);
+            } else {
+                auto* shell = host.shell(OverlayToolId::Lyrics);
+                const auto previousSize = shell->size();
+                shell->setMinimumSize(root_->minimumWindowSize());
+                if (shell->size() != previousSize) shell->afterShowContent();
+            }
+        }
         if (playerChanged) {
             resetTrack();
             startPlaybackSource();
@@ -224,8 +292,9 @@ public:
         root_ = new LyricsRoot(host.shell(OverlayToolId::Lyrics));
         root_->canvas->appearance = appearance_;
         resetTrack();
+        const auto minimum = root_->minimumWindowSize();
         host.show(OverlayToolId::Lyrics, QStringLiteral("歌词"), QStringLiteral("lyrics_window_geometry"),
-                  256, 92, 656, 200, root_, [this]() {
+                  minimum.width(), minimum.height(), 656, 200, root_, [this]() {
             root_ = nullptr;
             timer_.stop();
             lookup_.cancel();
@@ -437,6 +506,11 @@ public:
         if (!families.contains(style_.font)) families.prepend(style_.font);
         font->addItems(families);
         font->setCurrentText(style_.font);
+        auto* fontSize = new liveaio::util::ThemedSpinBox(look);
+        fontSize->setObjectName(QStringLiteral("LyricsFontSize"));
+        fontSize->setRange(kMinFontPixels, kMaxFontPixels);
+        fontSize->setSuffix(QStringLiteral(" px"));
+        fontSize->setValue(style_.fontPixels);
         const QStringList skins{QStringLiteral("填充"), QStringLiteral("描边填充")};
         auto* skin = new liveaio::util::ThemedComboBox(look);
         skin->addItems(skins);
@@ -464,7 +538,8 @@ public:
         playbackCard->layout()->addWidget(smtcHint);
         layout->addWidget(playbackCard);
         lookLayout->addWidget(sectionCard(QStringLiteral("皮肤和字体"), {
-            {QStringLiteral("皮肤"), skin}, {QStringLiteral("本机字体"), font}}, look));
+            {QStringLiteral("皮肤"), skin}, {QStringLiteral("本机字体"), font},
+            {QStringLiteral("歌词字号"), fontSize}}, look));
         lookLayout->addWidget(sectionCard(QStringLiteral("着色和翻译"), {
             {QStringLiteral("主歌词颜色"), colorButton(&Appearance::text)},
             {QStringLiteral("进度填色"), colorButton(&Appearance::fill)},
@@ -484,6 +559,7 @@ public:
 
         QObject::connect(open, &QPushButton::clicked, this, [this]() { runtime_->toggleOverlay(); });
         font->setOnChange([this](const QString& value) { style_.font = value; apply(); });
+        QObject::connect(fontSize, &QSpinBox::valueChanged, this, [this](int value) { style_.fontPixels = value; apply(); });
         skin->setOnChange([this, skins](const QString& value) { style_.skin = int(skins.indexOf(value)); apply(); });
         player->setOnChange([this, players, smtcHint](const QString& value) {
             const auto index = players.indexOf(value);

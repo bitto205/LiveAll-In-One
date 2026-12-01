@@ -320,6 +320,19 @@ public:
         return size;
     }
 
+    void refreshComponentMinimum(const QString& tool) {
+        const auto component = components_.value(tool);
+        if (!component) return;
+        const auto size = fitComponentSize(component, component->size());
+        const bool resized = size != component->size();
+        if (resized) component->resize(size);
+        if (selected_ == component) {
+            frame_->componentMinimum = component->componentMinimumSize();
+            frame_->setGeometry(component->geometry());
+        }
+        if (resized && onLayoutChanged) onLayoutChanged();
+    }
+
     QRect componentGeometry(const QString& tool) const {
         if (const auto widget = components_.value(tool)) {
             return widget->geometry().translated(content()->pos());
@@ -632,6 +645,13 @@ void OverlayHostService::saveBigScreen(const BigScreenLayout& layout) {
     }
     saved.append(layout.toConfig());
     writeConfigValue(QStringLiteral("overlay_big_screens"), saved);
+}
+
+void OverlayHostService::refreshScreenComponentMinimum(OverlayToolId tool) {
+    const auto screen = screens_.constFind(screenOwner(tool));
+    if (screen == screens_.cend() || !screen->shell) return;
+    if (auto* root = static_cast<BigScreenRoot*>(screen->shell->mountedRoot()))
+        root->refreshComponentMinimum(toolKey(tool));
 }
 
 QVariantList OverlayHostService::bigScreenOverview() const {
