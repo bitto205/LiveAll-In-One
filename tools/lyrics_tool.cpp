@@ -2,6 +2,7 @@
 #include <QFileDialog>
 #include <QFontDatabase>
 #include <QFontMetricsF>
+#include <QTextLayout>
 
 #include "lyrics_timing.h"
 #include "lyrics_snowflake_skin.h"
@@ -91,14 +92,15 @@ public:
         const QFontMetricsF metrics(lyricFont(true), this);
         const auto hanWidth = metrics.horizontalAdvance(QStringLiteral("天地玄黄宇宙洪荒日月星"));
         return {qCeil(hanWidth) + 2 * kHorizontalPadding,
-                qCeil(3 * metrics.height()) + 2 * verticalPadding()};
+                qCeil(3 * metrics.height())};
     }
 
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
-        const int yPad = verticalPadding();
+        const qreal mainHeight = QFontMetricsF(lyricFont(true), this).height();
+        const int yPad = qMin(verticalPadding(), qMax(0, (height() - qCeil(mainHeight)) / 2));
         const auto space = QRectF(rect()).adjusted(kHorizontalPadding, yPad, -kHorizontalPadding, -yPad);
         if (space.isEmpty()) return;
         auto index = lineAt(data.main, time);
@@ -109,12 +111,7 @@ protected:
             if (first != data.main.cend()) index = first - data.main.cbegin();
         }
         if (index < 0) {
-            painter.setFont(lyricFont(false));
-            const int flags = Qt::AlignCenter | Qt::TextWordWrap;
-            painter.setPen(QColor(0, 0, 0, 190));
-            painter.drawText(space.translated(1, 2), flags, status);
-            painter.setPen(appearance.text);
-            painter.drawText(space, flags, status);
+            paintStatus(painter, QRectF(rect()).adjusted(kHorizontalPadding, 4, -kHorizontalPadding, -4));
             return;
         }
         const auto& line = data.main.at(index);
@@ -126,7 +123,6 @@ protected:
         if (translated >= 0 && qAbs(data.translation.at(translated).start - line.start) <= 1500)
             translation = data.translation.at(translated).text;
 
-        const qreal mainHeight = QFontMetricsF(lyricFont(true), this).height();
         const qreal subHeight = translation.isEmpty() ? 0 : QFontMetricsF(lyricFont(false), this).height();
         const qreal gap = translation.isEmpty() ? 0 : 6;
         const qreal catRoom = appearance.skin == kSnowflakeSkin ? appearance.fontPixels * 0.90 : 0;
@@ -151,6 +147,60 @@ private:
         font.setWeight(main ? QFont::Bold : QFont::Medium);
         font.setPixelSize(main ? appearance.fontPixels : qRound(appearance.fontPixels * 0.72));
         return font;
+    }
+
+    void paintPlainGlyphs(QPainter& painter, const QPainterPath& glyphs, const QColor& color, int fontSize) const {
+        if (appearance.skin == 1) {
+            painter.strokePath(glyphs, QPen(QColor(20, 20, 24, 230), qMax(2.0, fontSize * 0.12),
+                                             Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        } else {
+            painter.translate(1, 2);
+            painter.fillPath(glyphs, QColor(0, 0, 0, 190));
+            painter.translate(-1, -2);
+        }
+        painter.fillPath(glyphs, color);
+    }
+
+    void paintStatus(QPainter& painter, const QRectF& area) {
+        if (status.isEmpty() || area.isEmpty()) return;
+        auto font = lyricFont(false);
+        if (appearance.skin == kSnowflakeSkin) font.setBold(true);
+        QTextLayout text(status, font, this);
+        QTextOption option;
+        option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+        text.setTextOption(option);
+        text.beginLayout();
+        qreal blockHeight = 0;
+        while (true) {
+            auto line = text.createLine();
+            if (!line.isValid()) break;
+            line.setLineWidth(area.width());
+            line.setPosition(QPointF(0, blockHeight));
+            blockHeight += line.height();
+        }
+        text.endLayout();
+        const qreal top = qMax(area.top(), area.center().y() - blockHeight / 2);
+        painter.save();
+        painter.setClipRect(area);
+        for (int i = 0; i < text.lineCount(); ++i) {
+            const auto line = text.lineAt(i);
+            const qreal baseline = top + line.y() + line.ascent();
+            if (baseline - line.ascent() >= area.bottom()) break;
+            const auto label = status.mid(line.textStart(), line.textLength()).trimmed();
+            const qreal width = QFontMetricsF(font, this).horizontalAdvance(label);
+            QPainterPath glyphs;
+            glyphs.addText(QPointF{}, font, label);
+            painter.save();
+            painter.translate(area.center().x() - width / 2, baseline);
+            if (appearance.skin == kSnowflakeSkin) {
+                // A static sample of the icing while no lyric is active.
+                snowflake_.paintText(painter, glyphs, font.pixelSize(), width, width);
+            } else {
+                paintPlainGlyphs(painter, glyphs, appearance.text, font.pixelSize());
+            }
+            painter.restore();
+        }
+        painter.restore();
     }
 
     struct LineShape {
@@ -215,15 +265,7 @@ private:
             painter.restore();
             return;
         }
-        if (appearance.skin == 1) {
-            painter.strokePath(shape.path, QPen(QColor(20, 20, 24, 230), qMax(2.0, font.pixelSize() * 0.12),
-                                                Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        } else {
-            painter.translate(1, 2);
-            painter.fillPath(shape.path, QColor(0, 0, 0, 190));
-            painter.translate(-1, -2);
-        }
-        painter.fillPath(shape.path, color);
+        paintPlainGlyphs(painter, shape.path, color, font.pixelSize());
         if (filled) {
             painter.setClipRect(QRectF(area.left() - x, -y, qMax<qreal>(0, x + progress - area.left()), height()),
                                 Qt::IntersectClip);
@@ -525,7 +567,11 @@ public:
         auto* status = new QLabel(playback);
         status->setObjectName(QStringLiteral("ToolTip"));
         status->setWordWrap(true);
-        auto* windowCard = sectionCard(QStringLiteral("悬浮歌词"), {{QStringLiteral("悬浮窗"), open}}, playback);
+        auto* translationToggle = new ThemedToggle(QString{}, style_.showTranslation, playback);
+        translationToggle->setObjectName(QStringLiteral("LyricsTranslationToggle"));
+        translationToggle->setAccessibleName(QStringLiteral("显示译文"));
+        auto* windowCard = sectionCard(QStringLiteral("悬浮歌词"), {
+            {QStringLiteral("悬浮窗"), open}, {QStringLiteral("显示译文"), translationToggle}}, playback);
         windowCard->layout()->addWidget(status);
         layout->addWidget(windowCard);
 
@@ -555,9 +601,6 @@ public:
         offset->setSingleStep(100);
         offset->setSuffix(QStringLiteral(" ms"));
         offset->setValue(style_.offset);
-        auto* translation = makeButton(style_.showTranslation ? QStringLiteral("已显示") : QStringLiteral("已隐藏"));
-        translation->setCheckable(true);
-        translation->setChecked(style_.showTranslation);
         auto* playbackCard = sectionCard(QStringLiteral("播放与同步"), {
             {QStringLiteral("播放器"), player}, {QStringLiteral("歌词偏移"), offset}}, playback);
         auto* smtcHint = new QLabel(QStringLiteral("使用 QQ 音乐或酷狗音乐时，请先在播放器设置中开启系统媒体传输控件（SMTC）。"), playbackCard);
@@ -579,8 +622,7 @@ public:
         lookLayout->addWidget(sectionCard(QStringLiteral("着色和翻译"), {
             {QStringLiteral("主歌词颜色"), mainColor},
             {QStringLiteral("进度填色"), fillColor},
-            {QStringLiteral("译文颜色"), colorButton(&Appearance::translation)},
-            {QStringLiteral("显示独立译文"), translation}}, look));
+            {QStringLiteral("译文颜色"), colorButton(&Appearance::translation)}}, look));
 
         auto* importMain = makeButton(QStringLiteral("导入歌词"));
         auto* importTranslation = makeButton(QStringLiteral("导入翻译"));
@@ -609,8 +651,7 @@ public:
             apply();
         });
         QObject::connect(offset, &QSpinBox::valueChanged, this, [this](int value) { style_.offset = value; apply(); });
-        QObject::connect(translation, &QPushButton::toggled, this, [this, translation](bool on) {
-            translation->setText(on ? QStringLiteral("已显示") : QStringLiteral("已隐藏"));
+        translationToggle->setOnToggled([this](bool on) {
             style_.showTranslation = on;
             apply();
         });

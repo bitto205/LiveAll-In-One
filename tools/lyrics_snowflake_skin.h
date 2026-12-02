@@ -57,12 +57,13 @@ public:
         constexpr qint64 bounceMs = 560;
         const qreal phase = elapsed < 0 ? 1.0 : (elapsed % bounceMs) / qreal(bounceMs);
         constexpr qreal pi = 3.141592653589793;
-        const qreal rise = phase < 0.76 ? std::sin(phase / 0.76 * pi) : 0;
+        const qreal flight = qMin(1.0, phase / 0.73);
+        const qreal rise = 4 * flight * (1 - flight);
         const qreal sway = elapsed < 0 ? 0 : std::sin((elapsed % (2 * bounceMs)) * pi / bounceMs);
         painter.save();
-        painter.translate(anchor + QPointF(0, -size * 0.18 * rise));
+        painter.translate(anchor + QPointF(0, -size * 0.40 * rise));
         painter.scale(size, size);
-        if (elapsed >= 0) paintTrail(painter, elapsed);
+        if (elapsed >= 0) paintTrail(painter, elapsed, rise);
 
         painter.save();
         painter.rotate(10 * sway);
@@ -340,7 +341,7 @@ private:
         return flake;
     }
 
-    static void paintTrail(QPainter& painter, qint64 elapsed) {
+    static void paintTrail(QPainter& painter, qint64 elapsed, qreal rise) {
         constexpr qint64 intervalMs = 22;
         constexpr qint64 maxLifetimeMs = 870;
         const qint64 first = qMax<qint64>(0, (elapsed - maxLifetimeMs) / intervalMs);
@@ -360,22 +361,29 @@ private:
             const qreal height = (particleNoise(id, 4) * 2 - 1) * width;
             // A narrow start opens into the swaying folds of the cape.
             const qreal y = 0.035 - 0.25 * spread + height * (height > 0 ? 0.72 : 1.0)
-                          + 0.22 * spread * ripple;
+                          + spread * (0.22 * ripple + 0.22 * rise);
             const qreal fade = 1 - age;
             const qreal appear = qMin(1.0, age * 24);
-            const qreal brightness = 142 + 96 * particleNoise(id, 5);
-            const QColor snow(236, 247, 255, qRound(brightness * appear * fade * std::sqrt(fade)));
-            const qreal scale = (0.36 + fade * 0.64) * (0.70 + 0.55 * particleNoise(id, 6));
+            const qreal brightness = 172 + 78 * particleNoise(id, 5);
+            const int alpha = qRound(brightness * appear * fade * (0.58 + 0.42 * std::sqrt(fade)));
+            const QColor snow(246, 251, 255, alpha);
+            const QColor shadow(121, 154, 189, qRound(alpha * 0.55));
+            const qreal scale = (0.36 + fade * 0.64) * (0.77 + 0.58 * particleNoise(id, 6));
             if (particleNoise(id, 7) > 0.80) {
                 painter.save();
                 painter.translate(x, y);
                 painter.rotate(60 * particleNoise(id, 8) + 66 * age);
                 painter.scale(0.13 * scale, 0.13 * scale);
-                painter.strokePath(trailSnowflake(), QPen(snow, 0.18, Qt::SolidLine, Qt::RoundCap));
+                painter.strokePath(trailSnowflake().translated(0.10, 0.20),
+                                   QPen(shadow, 0.29, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                painter.strokePath(trailSnowflake(), QPen(snow, 0.22, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
                 painter.restore();
             } else {
-                const qreal radius = (0.024 + 0.033 * particleNoise(id, 8)) * scale;
+                const qreal radius = (0.030 + 0.036 * particleNoise(id, 8)) * scale;
+                const qreal rim = radius + 0.012 * scale;
                 painter.setPen(Qt::NoPen);
+                painter.setBrush(shadow);
+                painter.drawEllipse(QPointF(x + 0.012 * scale, y + 0.020 * scale), rim, rim);
                 painter.setBrush(snow);
                 painter.drawEllipse(QPointF(x, y), radius, radius);
             }

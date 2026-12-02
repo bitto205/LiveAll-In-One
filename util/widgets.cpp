@@ -1265,7 +1265,7 @@ class ThemedToggle final : public QWidget {
 public:
     explicit ThemedToggle(const QString& cfgKey, bool defaultValue = true, QWidget* parent = nullptr)
         : QWidget(parent), key_(cfgKey) {
-        value_ = configGet(cfgKey, defaultValue).toBool();
+        value_ = key_.isEmpty() ? defaultValue : configGet(key_, defaultValue).toBool();
         pos_ = value_ ? 1.0 : 0.0;
         setFixedSize(48, 26);
         setCursor(Qt::PointingHandCursor);
@@ -1286,7 +1286,7 @@ public:
     void setValue(bool v, bool persist = true) {
         if (v == value_) return;
         value_ = v;
-        if (persist) configSet(key_, v);
+        if (persist && !key_.isEmpty()) configSet(key_, v);
         pos_ = v ? 1.0 : 0.0;
         update();
     }
@@ -1327,7 +1327,7 @@ protected:
             return;
         }
         value_ = !value_;
-        configSet(key_, value_);
+        if (!key_.isEmpty()) configSet(key_, value_);
         anim_->stop();
         anim_->setStartValue(pos_);
         anim_->setEndValue(value_ ? 1.0 : 0.0);
