@@ -4,6 +4,7 @@
 #include <QFontMetricsF>
 
 #include "lyrics_timing.h"
+#include "lyrics_snowflake_skin.h"
 #include "lyrics_sources.cpp"
 #include "lyrics_media.cpp"
 #include "lyrics_netease_direct.cpp"
@@ -13,6 +14,7 @@ namespace liveaio::tools::lyrics {
 static constexpr int kNetEaseDirectOption = 4;
 static constexpr int kMinFontPixels = 12;
 static constexpr int kMaxFontPixels = 96;
+static constexpr int kSnowflakeSkin = 2;
 
 struct Appearance {
     QString font = QApplication::font().family();
@@ -39,7 +41,7 @@ static Appearance loadAppearance() {
         const QColor color(saved.value(QString::fromLatin1(key)).toString());
         if (color.isValid()) *target = color;
     }
-    style.skin = qBound(0, saved.value("skin").toInt(), 1);
+    style.skin = qBound(0, saved.value("skin").toInt(), kSnowflakeSkin);
     bool validPlayer = false;
     const int savedPlayer = saved.value("player").toInt(&validPlayer);
     const int player = validPlayer && savedPlayer >= 0 && savedPlayer <= kNetEaseDirectOption
@@ -83,6 +85,7 @@ public:
     QString status;
     qint64 time = 0;
     bool previewFirstLine = false;
+    qint64 sleepElapsed = -1;
 
     QSize minimumSizeHint() const override {
         const QFontMetricsF metrics(lyricFont(true), this);
@@ -126,11 +129,12 @@ protected:
         const qreal mainHeight = QFontMetricsF(lyricFont(true), this).height();
         const qreal subHeight = translation.isEmpty() ? 0 : QFontMetricsF(lyricFont(false), this).height();
         const qreal gap = translation.isEmpty() ? 0 : 6;
-        const qreal top = space.center().y() - (mainHeight + gap + subHeight) / 2;
+        const qreal catRoom = appearance.skin == kSnowflakeSkin ? appearance.fontPixels * 0.90 : 0;
+        const qreal top = space.center().y() - (mainHeight + gap + subHeight - catRoom) / 2;
         const auto span = qMax<qint64>(1, end - line.start);
         const qreal fraction = std::clamp(qreal(time - line.start) / span, 0.0, 1.0);
         const QRectF mainArea(space.left(), top, space.width(), mainHeight);
-        drawLine(painter, mainArea, line.text, line.words, appearance.text, fraction, true);
+        drawLine(painter, mainArea, line.text, line.words, appearance.text, fraction, true, time - line.start);
         if (!translation.isEmpty()) {
             const QRectF subArea(space.left(), mainArea.bottom() + gap, space.width(), subHeight);
             drawLine(painter, subArea, translation, {}, appearance.translation, fraction, false);
@@ -157,7 +161,8 @@ private:
     };
 
     void drawLine(QPainter& painter, const QRectF& area, const QString& text,
-                  const QVector<LyricWord>& words, const QColor& color, qreal fraction, bool filled) {
+                  const QVector<LyricWord>& words, const QColor& color, qreal fraction, bool filled,
+                  qint64 elapsed = -1) {
         if (text.isEmpty() || area.height() < 8 || area.width() < 8) return;
         const auto font = lyricFont(filled);
         const QFontMetricsF metrics(font, this);
@@ -197,6 +202,19 @@ private:
         // horizontal overflow to the lyric viewport.
         painter.setClipRect(QRectF(area.left(), 0, area.width(), height()));
         painter.translate(x, y);
+        if (filled && appearance.skin == kSnowflakeSkin) {
+            snowflake_.paintText(painter, shape.path, font.pixelSize(), progress, shape.width);
+            painter.restore();
+            const qreal catSize = qMin(font.pixelSize() * 0.65, area.width() * 0.26);
+            const qreal center = std::clamp(x + progress, area.left() + catSize * 0.58, area.right() - catSize * 0.58);
+            const auto catY = y + shape.path.boundingRect().top() - catSize * 0.45;
+            painter.save();
+            painter.setClipRect(QRectF(area.left() - 3, 0, area.width() + 6, height()));
+            snowflake_.paintCat(painter, QPointF(center, catY), catSize,
+                                progress < shape.width ? elapsed : -1, time - elapsed, text, sleepElapsed);
+            painter.restore();
+            return;
+        }
         if (appearance.skin == 1) {
             painter.strokePath(shape.path, QPen(QColor(20, 20, 24, 230), qMax(2.0, font.pixelSize() * 0.12),
                                                 Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
@@ -216,6 +234,7 @@ private:
 
     LineShape mainShape_;
     LineShape subShape_;
+    SnowflakeSkin snowflake_;
 };
 
 class LyricsRoot final : public RippleOverlayRoot {
@@ -248,7 +267,9 @@ public:
         media_.onFailure = [this]() { setStatus(QStringLiteral("无法读取 Windows 媒体会话")); };
         timer_.setInterval(33);
         QObject::connect(&timer_, &QTimer::timeout, this, [this]() {
-            if (playing_ && root_ && root_->isVisible() && !root_->canvas->data.main.isEmpty()) repaintLyrics();
+            const bool sleeping = sleepClock_.isValid() && appearance_.skin == kSnowflakeSkin;
+            if ((playing_ || sleeping) && root_ && root_->isVisible() && !root_->canvas->data.main.isEmpty())
+                repaintLyrics();
         });
     }
 
@@ -350,6 +371,7 @@ private:
         track_ = {};
         trackKey_.clear();
         playing_ = false;
+        sleepClock_.invalidate();
         searching_ = false;
         lastPosition_ = -1;
         lastSampleStamp_ = 0;
@@ -395,6 +417,11 @@ private:
             clock_.start();
         }
         playing_ = playing;
+        if (frame.value("paused").toBool()) {
+            if (changed || !sleepClock_.isValid()) sleepClock_.start();
+        } else {
+            sleepClock_.invalidate();
+        }
         timeline_ = timeline;
         lastPosition_ = reported;
         lastSampleStamp_ = stamp;
@@ -455,6 +482,7 @@ private:
         if (!root_) return;
         root_->canvas->time = position() + appearance_.offset;
         root_->canvas->previewFirstLine = !timeline_;
+        root_->canvas->sleepElapsed = sleepClock_.isValid() ? sleepClock_.elapsed() : -1;
         root_->canvas->update();
     }
 
@@ -466,6 +494,7 @@ private:
     LyricsRoot* root_ = nullptr;
     QTimer timer_;
     QElapsedTimer clock_;
+    QElapsedTimer sleepClock_;
     Track track_;
     QString trackKey_;
     QString status_ = QStringLiteral("悬浮窗已关闭");
@@ -511,7 +540,7 @@ public:
         fontSize->setRange(kMinFontPixels, kMaxFontPixels);
         fontSize->setSuffix(QStringLiteral(" px"));
         fontSize->setValue(style_.fontPixels);
-        const QStringList skins{QStringLiteral("填充"), QStringLiteral("描边填充")};
+        const QStringList skins{QStringLiteral("填充"), QStringLiteral("描边填充"), QStringLiteral("雪花甜甜圈")};
         auto* skin = new liveaio::util::ThemedComboBox(look);
         skin->addItems(skins);
         skin->setCurrentText(skins.at(style_.skin));
@@ -540,9 +569,16 @@ public:
         lookLayout->addWidget(sectionCard(QStringLiteral("皮肤和字体"), {
             {QStringLiteral("皮肤"), skin}, {QStringLiteral("本机字体"), font},
             {QStringLiteral("歌词字号"), fontSize}}, look));
+        auto* mainColor = colorButton(&Appearance::text);
+        auto* fillColor = colorButton(&Appearance::fill);
+        const auto refreshColors = [this, mainColor, fillColor]() {
+            mainColor->setEnabled(style_.skin != kSnowflakeSkin);
+            fillColor->setEnabled(style_.skin != kSnowflakeSkin);
+        };
+        refreshColors();
         lookLayout->addWidget(sectionCard(QStringLiteral("着色和翻译"), {
-            {QStringLiteral("主歌词颜色"), colorButton(&Appearance::text)},
-            {QStringLiteral("进度填色"), colorButton(&Appearance::fill)},
+            {QStringLiteral("主歌词颜色"), mainColor},
+            {QStringLiteral("进度填色"), fillColor},
             {QStringLiteral("译文颜色"), colorButton(&Appearance::translation)},
             {QStringLiteral("显示独立译文"), translation}}, look));
 
@@ -560,7 +596,11 @@ public:
         QObject::connect(open, &QPushButton::clicked, this, [this]() { runtime_->toggleOverlay(); });
         font->setOnChange([this](const QString& value) { style_.font = value; apply(); });
         QObject::connect(fontSize, &QSpinBox::valueChanged, this, [this](int value) { style_.fontPixels = value; apply(); });
-        skin->setOnChange([this, skins](const QString& value) { style_.skin = int(skins.indexOf(value)); apply(); });
+        skin->setOnChange([this, skins, refreshColors](const QString& value) {
+            style_.skin = int(skins.indexOf(value));
+            refreshColors();
+            apply();
+        });
         player->setOnChange([this, players, smtcHint](const QString& value) {
             const auto index = players.indexOf(value);
             style_.directNetEase = index == kNetEaseDirectOption;

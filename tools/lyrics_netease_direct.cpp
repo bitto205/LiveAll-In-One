@@ -203,7 +203,7 @@ private:
         return {{"title", title}, {"artist", artistNames(song_.value("artists").toArray())},
                 {"album", song_.value("album").toObject().value("name")}, {"song", id},
                 {"duration", qRound64(duration * 1000)}, {"position", qRound64(qMin(position, duration) * 1000)},
-                {"playing", state == 1}};
+                {"playing", state == 1}, {"paused", state == 2}};
     }
 
     HANDLE process_ = nullptr;

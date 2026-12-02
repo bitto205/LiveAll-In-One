@@ -83,6 +83,7 @@ while (!$owner.HasExited) {
             $data = @{
                 id = $id; player = $kind; song = $song; title = $meta.Title; artist = $meta.Artist; album = $meta.AlbumTitle
                 playing = ($state.PlaybackStatus.ToString() -eq 'Playing')
+                paused = ($state.PlaybackStatus.ToString() -eq 'Paused')
                 position = $position; duration = $duration; stamp = $stamp
             }
         }
