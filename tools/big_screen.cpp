@@ -294,7 +294,8 @@ public:
     }
 
     std::function<void()> onLayoutChanged;
-    void addComponent(const QString& tool, RippleOverlayRoot* component, const QRect& geometry) {
+    void addComponent(const QString& tool, RippleOverlayRoot* component, const QRect& geometry,
+                      const QMap<QString, QPoint>& cardPositions = {}) {
         component->setProperty("bigScreenComponent", tool);
         components_.insert(tool, component);
         // Saved rectangles are relative to the window, including its shadow.
@@ -307,6 +308,12 @@ public:
             component->attachComponentChrome(this);
             relayoutChrome();
         }
+        auto& cards = floatingCards_[tool];
+        for (auto it = cardPositions.cbegin(); it != cardPositions.cend(); ++it) {
+            cards[it.key()].position = it.value();
+        }
+        component->onFloatingCardsChanged = [this, tool]() { syncFloatingCards(tool); };
+        syncFloatingCards(tool);
     }
 
     QSize fitComponentSize(const RippleOverlayRoot* component, QSize size) const {
@@ -340,9 +347,26 @@ public:
         return {};
     }
 
+    QMap<QString, QPoint> floatingCardPositions(const QString& tool) const {
+        QMap<QString, QPoint> positions;
+        const auto cards = floatingCards_.constFind(tool);
+        if (cards == floatingCards_.cend()) return positions;
+        for (auto it = cards->cbegin(); it != cards->cend(); ++it) positions.insert(it.key(), it->position);
+        return positions;
+    }
+
     void removeComponent(const QString& tool) {
         const auto widget = components_.take(tool);
         if (!widget) return;
+        widget->onFloatingCardsChanged = {};
+        auto cards = floatingCards_.take(tool);
+        for (const auto& card : cards) {
+            if (!card.widget || card.widget->parentWidget() != content()) continue;
+            if (floatingDrag_ == card.widget) finishFloatingDrag(false);
+            card.widget->hide();
+            card.widget->setProperty("bigScreenFloatingCard", false);
+            card.widget->setParent(card.home);
+        }
         if (selected_ == widget) selectComponent(nullptr);
         if (chromeComponent_ == widget) chromeComponent_.clear();
     }
@@ -352,6 +376,7 @@ public:
             if (const auto widget = components_.value(layer.tool)) widget->raise();
         }
         frame_->raise();
+        raiseFloatingCards();
     }
 
     QSize requiredCanvasSize() const {
@@ -368,6 +393,10 @@ public:
 protected:
     int extraChromeWidth() const override { return chromeComponent_ ? chromeComponent_->componentChromeWidth() : 0; }
     bool contentControlAt(const QPoint& local, Qt::CursorShape* cursor) const override {
+        if (auto* card = floatingCardWidget(content()->childAt(content()->mapFrom(this, local)))) {
+            if (cursor) *cursor = card->cursor().shape();
+            return true;
+        }
         return frame_ && frame_->isVisible() && frame_->controlAt(frame_->mapFrom(this, local), cursor);
     }
     void layoutExtraChrome(const QRect& rect) override {
@@ -380,7 +409,16 @@ protected:
         if (chromeComponent_) chromeComponent_->showComponentChrome(visible);
     }
     void onChromeVisualSync(bool shown, bool locked, bool transitioning) override {
-        if (locked) selectComponent(nullptr);
+        if (locked) {
+            finishFloatingDrag(false);
+            selectComponent(nullptr);
+        }
+        for (const auto& cards : std::as_const(floatingCards_)) {
+            for (const auto& card : cards) {
+                if (card.widget && card.widget->parentWidget() == content())
+                    card.widget->setAttribute(Qt::WA_TransparentForMouseEvents, locked);
+            }
+        }
         if (chromeComponent_) chromeComponent_->syncComponentChrome(shown, locked, transitioning);
     }
     void onChromeAccentProgress(qreal progress) override {
@@ -388,6 +426,16 @@ protected:
     }
     bool eventFilter(QObject* watched, QEvent* event) override {
         const auto type = event->type();
+        if (watched == content() && type == QEvent::Resize) placeFloatingCards();
+        auto* widget = qobject_cast<QWidget*>(watched);
+        if (type == QEvent::MouseButtonPress || type == QEvent::MouseButtonDblClick
+            || type == QEvent::MouseButtonRelease || type == QEvent::MouseMove
+            || type == QEvent::Hide || type == QEvent::UngrabMouse || type == QEvent::Resize) {
+            if (auto* card = floatingCardWidget(widget)) {
+                if (type == QEvent::Resize && card == widget) placeFloatingCards();
+                if (handleFloatingCardMouse(card, event)) return true;
+            }
+        }
         // The inner selection grips win over the overlapping window resize strip.
         if (watched == frame_ && type != QEvent::MouseButtonDblClick) return false;
         if (watched == hostWindow() && isVisible()
@@ -396,11 +444,11 @@ protected:
         }
         if (watched == hostWindow() && (event->type() == QEvent::WindowDeactivate
                                         || event->type() == QEvent::Hide)) {
+            finishFloatingDrag(false);
             selectComponent(nullptr);
         }
         if ((type == QEvent::MouseButtonPress || type == QEvent::MouseButtonDblClick) && isVisible()) {
             if (chromeLocked()) return false;
-            auto* widget = qobject_cast<QWidget*>(watched);
             // QWindow receives the press before Qt routes it to the hit QWidget.
             if (!widget) return false;
             const auto* mouse = static_cast<QMouseEvent*>(event);
@@ -427,12 +475,12 @@ protected:
             // handling will still receive its own mouse events normally.
             return false;
         }
-        auto* widget = qobject_cast<QWidget*>(watched);
         return widget && (widget == content() || content()->isAncestorOf(widget))
             ? RippleOverlayRoot::eventFilter(watched, event) : false;
     }
 
     bool contentWantsMouse(const QPoint& local) const override {
+        if (floatingDrag_ || floatingCardWidget(content()->childAt(local))) return true;
         for (auto* child : content()->children()) {
             const auto* component = dynamic_cast<RippleOverlayRoot*>(child);
             if (component && component->isVisible() && component->geometry().contains(local)) return true;
@@ -441,6 +489,137 @@ protected:
     }
 
 private:
+    struct FloatingCard {
+        QPointer<QWidget> widget;
+        QPointer<QWidget> home;
+        QPoint position;
+    };
+
+    // The card widgets are shared with standalone tools, but screen positions
+    // belong to the screen layout and use its inner canvas coordinates.
+    void syncFloatingCards(const QString& tool) {
+        const auto component = components_.value(tool);
+        if (!component) return;
+        auto& cards = floatingCards_[tool];
+        QSet<QString> active;
+        for (const auto& item : component->screenFloatingCards()) {
+            if (!item.widget || !item.home) continue;
+            active.insert(item.id);
+            if (!cards.contains(item.id)) {
+                cards[item.id].position = component->mapTo(content(), item.anchor);
+            }
+            auto& card = cards[item.id];
+            card.widget = item.widget;
+            card.home = item.home;
+            if (item.widget->parentWidget() != content()) {
+                item.widget->setProperty("bigScreenFloatingCard", true);
+                item.widget->setParent(content());
+                item.widget->adjustSize();
+                item.widget->setCursor(Qt::OpenHandCursor);
+            }
+            item.widget->setAttribute(Qt::WA_TransparentForMouseEvents, chromeLocked());
+            item.widget->setVisible(item.visible);
+        }
+        for (auto it = cards.begin(); it != cards.end();) {
+            if (active.contains(it.key())) {
+                ++it;
+            } else {
+                if (it->widget && it->widget->parentWidget() == content()) {
+                    it->widget->hide();
+                    it->widget->setProperty("bigScreenFloatingCard", false);
+                    it->widget->setParent(it->home);
+                }
+                it = cards.erase(it);
+            }
+        }
+        placeFloatingCards();
+        raiseFloatingCards();
+    }
+
+    QPoint clampFloatingCard(const QWidget* card, const QPoint& desired) const {
+        constexpr int pad = 6;
+        const auto area = content()->rect().adjusted(pad, pad, -pad, -pad);
+        const int right = qMax(area.left(), area.right() - card->width() + 1);
+        const int bottom = qMax(area.top(), area.bottom() - card->height() + 1);
+        return {qBound(area.left(), desired.x(), right), qBound(area.top(), desired.y(), bottom)};
+    }
+
+    void placeFloatingCards() {
+        for (const auto& cards : std::as_const(floatingCards_)) {
+            for (const auto& card : cards) {
+                if (card.widget && card.widget != floatingDrag_ && card.widget->parentWidget() == content())
+                    card.widget->move(clampFloatingCard(card.widget, card.position));
+            }
+        }
+    }
+
+    QWidget* floatingCardWidget(QWidget* widget) const {
+        if (chromeLocked() || widget == content()) return nullptr;
+        while (widget && widget->parentWidget() != content()) widget = widget->parentWidget();
+        return widget && widget->property("bigScreenFloatingCard").toBool() ? widget : nullptr;
+    }
+
+    void raiseFloatingCards() {
+        const auto children = content()->children();
+        for (auto* child : children) {
+            auto* widget = qobject_cast<QWidget*>(child);
+            if (widget && widget->property("bigScreenFloatingCard").toBool()) widget->raise();
+        }
+    }
+
+    bool handleFloatingCardMouse(QWidget* card, QEvent* event) {
+        switch (event->type()) {
+        case QEvent::Hide:
+        case QEvent::UngrabMouse:
+            if (floatingDrag_ == card) finishFloatingDrag(false);
+            return false;
+        case QEvent::MouseButtonPress:
+        case QEvent::MouseButtonDblClick: {
+            const auto* mouse = static_cast<QMouseEvent*>(event);
+            if (mouse->button() != Qt::LeftButton) return false;
+            selectComponent(nullptr);
+            floatingDrag_ = card;
+            floatingDragStart_ = card->pos();
+            floatingDragOffset_ = card->mapFromGlobal(mouse->globalPosition().toPoint());
+            card->setCursor(Qt::ClosedHandCursor);
+            card->raise();
+            card->grabMouse();
+            return true;
+        }
+        case QEvent::MouseMove: {
+            const auto* mouse = static_cast<QMouseEvent*>(event);
+            if (floatingDrag_ != card || !(mouse->buttons() & Qt::LeftButton)) return false;
+            const auto position = content()->mapFromGlobal(mouse->globalPosition().toPoint()) - floatingDragOffset_;
+            card->move(clampFloatingCard(card, position));
+            return true;
+        }
+        case QEvent::MouseButtonRelease:
+            if (floatingDrag_ != card || static_cast<QMouseEvent*>(event)->button() != Qt::LeftButton) return false;
+            finishFloatingDrag(true);
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    void finishFloatingDrag(bool save) {
+        auto* widget = floatingDrag_.data();
+        if (!widget) return;
+        floatingDrag_.clear();
+        if (QWidget::mouseGrabber() == widget) widget->releaseMouse();
+        widget->setCursor(Qt::OpenHandCursor);
+        if (save && widget->pos() != floatingDragStart_) {
+            for (auto& cards : floatingCards_) {
+                for (auto& card : cards) {
+                    if (card.widget == widget) card.position = widget->pos();
+                }
+            }
+            if (onLayoutChanged) onLayoutChanged();
+        } else {
+            placeFloatingCards();
+        }
+    }
+
     QList<RippleOverlayRoot*> componentsAt(const QPoint& local) const {
         QList<RippleOverlayRoot*> layers;
         const auto children = content()->children();
@@ -459,6 +638,7 @@ private:
             frame_->componentAspect = component->componentAspect();
             frame_->setGeometry(component->geometry());
             frame_->raise();
+            raiseFloatingCards();
         }
         frame_->setVisible(component != nullptr);
 #ifdef Q_OS_WIN
@@ -478,6 +658,10 @@ private:
     ScreenSelectionFrame* frame_ = nullptr;
     QTimer* saveGeometry_ = nullptr;
     QMap<QString, QPointer<RippleOverlayRoot>> components_;
+    QMap<QString, QMap<QString, FloatingCard>> floatingCards_;
+    QPointer<QWidget> floatingDrag_;
+    QPoint floatingDragStart_;
+    QPoint floatingDragOffset_;
     QPointer<RippleOverlayRoot> selected_;
     QPointer<RippleOverlayRoot> chromeComponent_;
 };
@@ -604,8 +788,9 @@ void OverlayHostService::mountBigScreen(BigScreenLayout layout) {
     for (auto& component : layout.components) {
         auto* widget = moveToScreen(toolFromKey(component.tool), id, root->content());
         if (widget) {
-            root->addComponent(component.tool, widget, component.rect);
+            root->addComponent(component.tool, widget, component.rect, component.cards);
             component.rect = root->componentGeometry(component.tool);
+            component.cards = root->floatingCardPositions(component.tool);
         }
     }
     const auto required = root->requiredCanvasSize();
@@ -622,6 +807,7 @@ void OverlayHostService::mountBigScreen(BigScreenLayout layout) {
         if (it == screens_.end()) return;
         for (auto& component : it->layout.components) {
             component.rect = root->componentGeometry(component.tool);
+            component.cards = root->floatingCardPositions(component.tool);
         }
         it->layout.bounds = it->shell->geometry();
         it->shell->recordScreenChrome(it->layout);
@@ -716,7 +902,10 @@ bool OverlayHostService::editBigScreen(const QString& id, const QString& action,
         layout = active->layout;
         layout.bounds = active->shell->geometry();
         active->shell->recordScreenChrome(layout);
-        for (auto& component : layout.components) component.rect = root->componentGeometry(component.tool);
+        for (auto& component : layout.components) {
+            component.rect = root->componentGeometry(component.tool);
+            component.cards = root->floatingCardPositions(component.tool);
+        }
     }
     if (action.startsWith(QLatin1String("add:"))) {
         const auto tool = action.mid(4);
@@ -776,7 +965,7 @@ bool OverlayHostService::editBigScreen(const QString& id, const QString& action,
             layout.bounds.setSize(layout.bounds.size().expandedTo(
                 QSize(added.right() + 1 + margins.right(), added.bottom() + 1 + margins.bottom())));
         }
-        layout.components.append({tool, added});
+        layout.components.append({tool, added, root ? root->floatingCardPositions(tool) : QMap<QString, QPoint>{}});
     } else if (action.startsWith(QLatin1String("remove:"))) {
         const auto tool = action.mid(7);
         const auto component = std::find_if(layout.components.begin(), layout.components.end(),
@@ -867,9 +1056,11 @@ void OverlayHostService::closeBigScreen(const QString& id) {
         active.shell->setOnScreenChromeChanged({});
         active.layout.bounds = active.shell->geometry();
         active.shell->recordScreenChrome(active.layout);
-        if (const auto* root = dynamic_cast<BigScreenRoot*>(active.shell->mountedRoot())) {
+        if (auto* root = dynamic_cast<BigScreenRoot*>(active.shell->mountedRoot())) {
             for (auto& component : active.layout.components) {
                 component.rect = root->componentGeometry(component.tool);
+                component.cards = root->floatingCardPositions(component.tool);
+                root->removeComponent(component.tool);
             }
         }
     }

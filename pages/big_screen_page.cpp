@@ -67,9 +67,18 @@ protected:
     }
 
 private:
-    static QString toolName(const QString& id) {
+    static QList<QPair<QString, QString>> screenTools() {
+        QList<QPair<QString, QString>> tools;
         for (const auto& tool : toolCatalog()) {
-            if (tool.id == id) return tool.name;
+            if (tool.id != QLatin1String("memo")) tools.append({tool.id, tool.name});
+        }
+        tools.append({QStringLiteral("song_request"), QStringLiteral("点歌备忘")});
+        return tools;
+    }
+
+    static QString toolName(const QString& id) {
+        for (const auto& [key, name] : screenTools()) {
+            if (key == id) return name;
         }
         return id;
     }
@@ -119,11 +128,10 @@ private:
         auto* row = new QHBoxLayout(options);
         row->setContentsMargins(0, 0, 0, 0);
         QVector<QPair<QString, OutlinedButton*>> choices;
-        for (const auto& tool : toolCatalog()) {
-            if (tool.id == QLatin1String("memo")) continue;
-            auto* choice = new OutlinedButton(tool.name, options);
+        for (const auto& [id, name] : screenTools()) {
+            auto* choice = new OutlinedButton(name, options);
             choice->setCheckable(true);
-            choices.append({tool.id, choice});
+            choices.append({id, choice});
             row->addWidget(choice);
         }
         row->addStretch();
@@ -162,15 +170,15 @@ private:
         QStringList options;
         QStringList disabled;
         QHash<QString, QString> ids;
-        for (const auto& tool : toolCatalog()) {
-            if (tool.id == QLatin1String("memo") || existing.contains(QJsonValue(tool.id))) continue;
-            QString label = tool.name;
-            if (open && ToolsPlugin::instance().overlayState(tool.id) != 0) {
+        for (const auto& [tool, name] : screenTools()) {
+            if (existing.contains(QJsonValue(tool))) continue;
+            QString label = name;
+            if (open && ToolsPlugin::instance().overlayState(tool) != 0) {
                 label += QStringLiteral("（运行中）");
                 disabled.append(label);
             }
             options.append(label);
-            ids.insert(label, tool.id);
+            ids.insert(label, tool);
         }
         popup->openAt(anchor, options, {}, [this, id, ids](const QString& label) {
             run(id, QStringLiteral("add:") + ids.value(label));
@@ -270,8 +278,8 @@ private:
                 reason->setWordWrap(true);
                 body->addWidget(reason);
             }
-            QString instructions = QStringLiteral("双击组件可调整位置和大小。组件重叠时，在同一处再次双击可切换图层。");
-            if (locked) instructions = QStringLiteral("大屏已锁定。解锁后可调整组件的位置、大小和图层顺序。");
+            QString instructions = QStringLiteral("双击组件可调整位置和大小，重叠时再次双击可切换图层。小卡片可在大屏内直接拖动。");
+            if (locked) instructions = QStringLiteral("大屏已锁定。解锁后可移动小卡片或调整组件布局。");
             else if (layers.isEmpty()) instructions = QStringLiteral("点击「添加工具」加入组件。");
             auto* hint = new QLabel(instructions, tab);
             hint->setObjectName(QStringLiteral("PageSubtitle"));

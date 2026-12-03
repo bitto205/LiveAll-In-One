@@ -60,6 +60,7 @@ using liveaio::util::ThemedComboBox;
 using liveaio::util::prepareAppAlphaFormat;
 }  // namespace liveaio::tools
 
+#include "song_request_tool.cpp"
 #include "memo_tool.cpp"
 #include "danmu_tool.cpp"
 #include "overtime_tool.cpp"
@@ -106,7 +107,13 @@ public:
 
         ToolWindowBase* panel = nullptr;
         if (id == QStringLiteral("memo")) {
-            panel = createMemoTool(core_);
+            panel = createMemoTool(core_, [this]() {
+                overlayCommand(QStringLiteral("song_request"), QStringLiteral("toggle"));
+            }, [this]() {
+                const auto entry = entries_.constFind(QStringLiteral("song_request"));
+                if (entry != entries_.cend())
+                    static_cast<SongRequestRuntime*>(entry->runtime)->refreshSettings();
+            });
         } else if (id == QStringLiteral("danmu")) {
             panel = createDanmuTool(core_, static_cast<DanmuToolRuntime*>(entry->runtime));
         } else if (id == QStringLiteral("overtime")) {
@@ -173,6 +180,8 @@ public:
                 ->toggleOverlay(ot::loadSettings(), nullptr);
         } else if (tool == OverlayToolId::Leaf) {
             static_cast<leaf::LeafToolRuntime*>(entry->runtime)->toggleOverlay(nullptr);
+        } else if (tool == OverlayToolId::SongRequest) {
+            static_cast<SongRequestRuntime*>(entry->runtime)->toggleOverlay();
         } else {
             static_cast<lyrics::LyricsRuntime*>(entry->runtime)->toggleOverlay();
         }
@@ -213,7 +222,7 @@ public:
             ToolEntry& entry = entries_[id];
             entry.panel = nullptr;
             entry.demandOn = false;
-            if (id != QStringLiteral("lyrics")) publishToolDemand(id, false);
+            if (usesToolDemand(id)) publishToolDemand(id, false);
             if (entry.runtime) {
                 entry.runtime->deleteLater();
                 entry.runtime = nullptr;
@@ -255,8 +264,12 @@ private:
         OverlayHostService::instance().prepare(tool);
     }
 
+    static bool usesToolDemand(const QString& id) {
+        return id != QStringLiteral("lyrics") && id != QStringLiteral("song_request");
+    }
+
     void publishDemand(const QString& id, bool active) {
-        if (id == QStringLiteral("lyrics")) return;
+        if (!usesToolDemand(id)) return;
         if (entries_.contains(id)) {
             ToolEntry& entry = entries_[id];
             if (entry.demandOn == active) return;
@@ -279,6 +292,8 @@ private:
             entry.runtime = leaf::createLeafRuntime(this, [this, id]() { tryReleaseTool(id); });
         } else if (id == QStringLiteral("lyrics")) {
             entry.runtime = new lyrics::LyricsRuntime(this, [this, id]() { tryReleaseTool(id); });
+        } else if (id == QStringLiteral("song_request")) {
+            entry.runtime = new SongRequestRuntime(core_, this, [this, id]() { tryReleaseTool(id); });
         } else if (id != QStringLiteral("memo")) {
             return nullptr;
         }
@@ -299,7 +314,7 @@ private:
         if (entry.panel) return;
         if (entry.runtime && entry.runtime->isOverlayActive()) return;
         entry.demandOn = false;
-        if (id != QStringLiteral("lyrics")) publishToolDemand(id, false);
+        if (usesToolDemand(id)) publishToolDemand(id, false);
         if (entry.runtime) {
             entry.runtime->deleteLater();
             entry.runtime = nullptr;
@@ -313,7 +328,8 @@ private:
 
     void dispatchPacket(const QJsonObject& packet) {
         const QString op = packet.value(QStringLiteral("op")).toString();
-        if (op != QStringLiteral("memo.item") && op != QStringLiteral("danmu.show")
+        if (op != QStringLiteral("memo.item") && op != QStringLiteral("song_request.queue")
+            && op != QStringLiteral("danmu.show")
             && op != QStringLiteral("tick") && op != QStringLiteral("ledger")
             && op != QStringLiteral("leaf.spawn")) {
             return;

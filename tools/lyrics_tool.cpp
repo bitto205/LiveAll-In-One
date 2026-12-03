@@ -556,7 +556,9 @@ public:
         : TabbedToolWindow(core, {QStringLiteral("悬浮窗"), QStringLiteral("外观")}),
           runtime_(runtime), style_(runtime->appearance()) {
         setWindowTitle(QStringLiteral("歌词设置"));
-        resize(560, 470);
+        const QSize preferredSize(620, 680);
+        const auto available = screen()->availableGeometry().size();
+        resize(preferredSize.boundedTo(available - QSize(16, 48)));
         auto* playback = new QWidget;
         auto* look = new QWidget;
         addTabPage(scrollPage(playback));
@@ -695,7 +697,7 @@ private:
             QColorDialog dialog(style_.*member, this);
             dialog.setWindowTitle(QStringLiteral("选择颜色"));
             dialog.setOption(QColorDialog::DontUseNativeDialog);
-            applyDialogTheme(dialog);
+            applyToolDialogTheme(dialog);
             if (dialog.exec() != QDialog::Accepted) return;
             const auto picked = dialog.selectedColor();
             style_.*member = picked;
@@ -707,30 +709,12 @@ private:
 
     void apply() { info_.clear(); runtime_->applyAppearance(style_); }
 
-    static void applyDialogTheme(QDialog& dialog) {
-        const auto& colors = theme();
-        auto palette = dialog.palette();
-        palette.setColor(QPalette::Window, QColor(colors.bg));
-        palette.setColor(QPalette::Base, QColor(colors.card));
-        palette.setColor(QPalette::Button, QColor(colors.card));
-        palette.setColor(QPalette::Text, QColor(colors.text));
-        palette.setColor(QPalette::WindowText, QColor(colors.text));
-        palette.setColor(QPalette::ButtonText, QColor(colors.text));
-        palette.setColor(QPalette::Highlight, QColor(colors.hover));
-        palette.setColor(QPalette::HighlightedText, QColor(colors.text));
-        dialog.setPalette(palette);
-        dialog.setStyleSheet(liveaio::util::toolQss() + QStringLiteral(
-            "QDialog { background: %1; } QAbstractItemView { background: %2; }"
-            "QAbstractItemView::item:selected { background: %3; color: %4; }")
-            .arg(colors.bg, colors.card, colors.hover, colors.text));
-    }
-
     void importFile(bool translation) {
         QFileDialog dialog(this, translation ? QStringLiteral("导入翻译") : QStringLiteral("导入歌词"),
                            QString(), QStringLiteral("LRC (*.lrc)"));
         dialog.setOption(QFileDialog::DontUseNativeDialog);
         dialog.setFileMode(QFileDialog::ExistingFile);
-        applyDialogTheme(dialog);
+        applyToolDialogTheme(dialog);
         if (dialog.exec() != QDialog::Accepted || dialog.selectedFiles().isEmpty()) return;
         const auto path = dialog.selectedFiles().first();
         info_ = runtime_->importLrc(path, translation) ? QStringLiteral("已导入本地 LRC") : QStringLiteral("LRC 中没有可用的时间戳");

@@ -83,7 +83,7 @@ func DefaultCapabilities() Capabilities {
 		ConfigOwner:     "go_core",
 		ListenerOwner:   "listener_boundary",
 		SupportsRoutes:  []string{"1", "2", "3", "4"},
-		ToolEvents:      []string{OpTick, OpLedger, OpDanmuShow, OpMemoItem, OpLeafSpawn},
+		ToolEvents:      []string{OpTick, OpLedger, OpDanmuShow, OpMemoItem, OpLeafSpawn, OpSongRequestQueue},
 		ToolCommands: []string{
 			OpToolOvertimeSet,
 			OpToolOvertimeCmd,
@@ -92,6 +92,8 @@ func DefaultCapabilities() Capabilities {
 			OpToolLeafSim,
 			OpToolDanmuSet,
 			OpToolMemoSet,
+			OpToolSongRequestGet,
+			OpToolSongRequestComplete,
 			OpUICommand,
 			OpConfigSet,
 			OpConfigGet,

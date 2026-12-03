@@ -405,6 +405,32 @@ protected:
     QVector<bool> tabBuilt_;
 };
 
+class OverlayRuleCard : public QFrame {
+public:
+    explicit OverlayRuleCard(QWidget* parent = nullptr) : QFrame(parent) {
+        setAttribute(Qt::WA_StyledBackground);
+        setAutoFillBackground(false);
+        setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(QPen(QColor(255, 255, 255, 52), 1.0));
+        p.setBrush(QColor(96, 98, 106, 150));
+        p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6.0, 6.0);
+    }
+};
+
+struct ScreenFloatingCard {
+    QString id;
+    QWidget* widget;
+    QWidget* home;
+    QPoint anchor;
+    bool visible = true;
+};
+
 // ─────────────────────────────────────────────
 // 悬浮窗外框：顶栏 + 三侧边框以左上圆圈为圆心做圆形 clip 波纹展开
 // （旧 tools/danmu_tool._DanmuRoot 与 overtime_tool._OvertimeRoot 的共同部分）
@@ -542,6 +568,8 @@ public:
     virtual void syncComponentChrome(bool, bool, bool) {}
     virtual void accentComponentChrome(qreal) {}
     virtual bool componentChromeContains(const QPoint&) const { return false; }
+    virtual QList<ScreenFloatingCard> screenFloatingCards() const { return {}; }
+    std::function<void()> onFloatingCardsChanged;
     static QMargins innerFrameMargins() {
         const int edge = kShadowW + kBorderW;
         return QMargins(edge, kTopbarH, edge, edge);
@@ -2232,7 +2260,7 @@ public:
     bool hasMountedContent() const { return root() != nullptr; }
 };
 
-enum class OverlayToolId { None, Danmu, Overtime, Leaf, Lyrics };
+enum class OverlayToolId { None, Danmu, Overtime, Leaf, Lyrics, SongRequest };
 
 class OverlayHostService final : public QObject {
 public:
@@ -2313,7 +2341,8 @@ public:
         s->shell->setOnClosed([this, tool]() { teardown(tool); });
         s->shell->mountRoot(root, s->destroyer);
         root->setOnClose([this, tool]() { teardown(tool); });
-        root->setOnMergeClicked([this, tool]() { selectMerge(toolKey(tool)); });
+        if (BigScreenLayout::supportsTool(toolKey(tool)))
+            root->setOnMergeClicked([this, tool]() { selectMerge(toolKey(tool)); });
         root->setMergeSelected(false);
         if (!openingScreen_) {
             s->shell->show();
@@ -2361,7 +2390,7 @@ public:
         const auto ids = screens_.keys();
         for (const auto& id : ids) closeBigScreen(id);
         for (const auto tool : {OverlayToolId::Danmu, OverlayToolId::Overtime, OverlayToolId::Leaf,
-                                OverlayToolId::Lyrics}) {
+                                OverlayToolId::Lyrics, OverlayToolId::SongRequest}) {
             if (const auto owner = screenOwner(tool); !owner.isEmpty()) {
                 closeScreenComponent(tool, owner);
             }
@@ -2375,6 +2404,7 @@ public:
         case OverlayToolId::Overtime: return QStringLiteral("overtime");
         case OverlayToolId::Leaf: return QStringLiteral("leaf");
         case OverlayToolId::Lyrics: return QStringLiteral("lyrics");
+        case OverlayToolId::SongRequest: return QStringLiteral("song_request");
         default: return {};
         }
     }
@@ -2384,6 +2414,7 @@ public:
         if (key == QLatin1String("overtime")) return OverlayToolId::Overtime;
         if (key == QLatin1String("leaf")) return OverlayToolId::Leaf;
         if (key == QLatin1String("lyrics")) return OverlayToolId::Lyrics;
+        if (key == QLatin1String("song_request")) return OverlayToolId::SongRequest;
         return OverlayToolId::None;
     }
 
@@ -2436,13 +2467,14 @@ private:
     };
 
     explicit OverlayHostService(QObject* parent)
-        : QObject(parent), danmu_(this), overtime_(this), leaf_(this), lyrics_(this) {}
+        : QObject(parent), danmu_(this), overtime_(this), leaf_(this), lyrics_(this), songRequest_(this) {}
 
     Slot* slot(OverlayToolId id) {
         if (id == OverlayToolId::Danmu) return &danmu_;
         if (id == OverlayToolId::Overtime) return &overtime_;
         if (id == OverlayToolId::Leaf) return &leaf_;
         if (id == OverlayToolId::Lyrics) return &lyrics_;
+        if (id == OverlayToolId::SongRequest) return &songRequest_;
         return nullptr;
     }
     const Slot* slot(OverlayToolId id) const {
@@ -2450,6 +2482,7 @@ private:
         if (id == OverlayToolId::Overtime) return &overtime_;
         if (id == OverlayToolId::Leaf) return &leaf_;
         if (id == OverlayToolId::Lyrics) return &lyrics_;
+        if (id == OverlayToolId::SongRequest) return &songRequest_;
         return nullptr;
     }
 
@@ -2494,9 +2527,28 @@ private:
     Slot overtime_;
     Slot leaf_;
     Slot lyrics_;
+    Slot songRequest_;
 };
 
 // 旧 memo._section：卡片 + 标题 + 若干「文字 / 控件」行。
+static void applyToolDialogTheme(QDialog& dialog) {
+    const auto& colors = liveaio::util::theme();
+    auto palette = dialog.palette();
+    palette.setColor(QPalette::Window, QColor(colors.bg));
+    palette.setColor(QPalette::Base, QColor(colors.card));
+    palette.setColor(QPalette::Button, QColor(colors.card));
+    palette.setColor(QPalette::Text, QColor(colors.text));
+    palette.setColor(QPalette::WindowText, QColor(colors.text));
+    palette.setColor(QPalette::ButtonText, QColor(colors.text));
+    palette.setColor(QPalette::Highlight, QColor(colors.hover));
+    palette.setColor(QPalette::HighlightedText, QColor(colors.text));
+    dialog.setPalette(palette);
+    dialog.setStyleSheet(liveaio::util::toolQss() + QStringLiteral(
+        "QDialog { background: %1; } QAbstractItemView { background: %2; }"
+        "QAbstractItemView::item:selected { background: %3; color: %4; }")
+        .arg(colors.bg, colors.card, colors.hover, colors.text));
+}
+
 static QFrame* sectionCard(const QString& title, const QVector<QPair<QString, QWidget*>>& rows,
                            QWidget* parent = nullptr) {
     auto* card = new QFrame(parent);

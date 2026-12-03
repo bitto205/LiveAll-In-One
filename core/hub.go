@@ -33,6 +33,7 @@ type hub struct {
 	leaf        *LeafEngine
 	danmu       *Danmu
 	memo        *Memo
+	songs       songRequests
 	config      *ConfigStore
 	log         *slog.Logger
 	shutdown    func()
@@ -94,6 +95,9 @@ func startHub(ctx context.Context, root, tcp string, log *slog.Logger, shutdown 
 	})
 	h.danmu = NewDanmu()
 	h.memo = NewMemo()
+	if err := h.songs.load(h.config); err != nil {
+		h.log.Warn("load song requests", "err", err)
+	}
 
 	srv := &Server{
 		TCPAddr: tcp,
@@ -551,6 +555,18 @@ func (h *hub) handle(c *Conn, env Envelope) {
 		s := NormalizeMemoSettings(env["settings"])
 		h.memo.Set(s)
 
+	case OpToolSongRequestGet:
+		_ = c.Send(h.songs.snapshot())
+
+	case OpToolSongRequestComplete:
+		id, _ := env["id"].(string)
+		queue, err := h.songs.complete(h.config, id)
+		if err != nil {
+			_ = c.Send(Envelope{"op": OpError, "code": "song_request_save_failed", "msg": err.Error()})
+			return
+		}
+		h.send(queue)
+
 	case OpToolDemand:
 		tool, _ := env["tool"].(string)
 		h.setToolDemand(tool, boolValue(env["active"], false))
@@ -564,6 +580,10 @@ func (h *hub) handle(c *Conn, env Envelope) {
 		if err := h.config.Set(key, env["value"]); err != nil {
 			_ = c.Send(Envelope{"op": OpError, "code": "config_set_failed", "msg": err.Error(), "key": key})
 			return
+		}
+		if key == songRequestGiftKey {
+			gift, _ := env["value"].(string)
+			h.songs.setGift(gift)
 		}
 		_ = c.Send(Envelope{"op": OpConfigOk, "key": key, "value": env["value"]})
 
@@ -696,5 +716,10 @@ func (h *hub) afterMessage(m listener.Msg) {
 		if item := h.memo.Accept(m, diamonds); item != nil {
 			h.send(Envelope(item))
 		}
+	}
+	if queue, err := h.songs.accept(h.config, m); err != nil {
+		h.log.Warn("save song requests", "err", err)
+	} else if queue != nil {
+		h.send(queue)
 	}
 }

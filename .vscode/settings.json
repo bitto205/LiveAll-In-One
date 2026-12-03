@@ -1,12 +1,15 @@
 {
   "cmake.sourceDirectory": "${workspaceFolder}/scripts",
-  "cmake.buildDirectory": "${workspaceFolder}/build/cmake/all",
+  "cmake.buildDirectory": "${workspaceFolder}/build/cmake/vscode",
   "cmake.generator": "Ninja",
   "cmake.configureOnOpen": true,
+  "cmake.configureArgs": [
+    "-DCMAKE_C_COMPILER:FILEPATH=C:/Qt/Tools/mingw1310_64/bin/gcc.exe",
+    "-DCMAKE_CXX_COMPILER:FILEPATH=C:/Qt/Tools/mingw1310_64/bin/g++.exe"
+  ],
   "cmake.configureSettings": {
     "CMAKE_PREFIX_PATH": "C:/Qt/6.8.3/mingw_64",
-    "CMAKE_C_COMPILER": "C:/Qt/Tools/mingw1310_64/bin/gcc.exe",
-    "CMAKE_CXX_COMPILER": "C:/Qt/Tools/mingw1310_64/bin/g++.exe",
+    "Qt6_DIR": "C:/Qt/6.8.3/mingw_64/lib/cmake/Qt6",
     "CMAKE_MAKE_PROGRAM": "ninja",
     "LIVEAIO_OUT_DIR": "${workspaceFolder}/build/build_work/custom"
   }

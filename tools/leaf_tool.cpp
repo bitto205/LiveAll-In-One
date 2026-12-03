@@ -1189,26 +1189,6 @@ private:
     std::function<QSet<QString>()> blockedFn_;
 };
 
-class LeafOverlayRuleCard final : public QFrame {
-public:
-    explicit LeafOverlayRuleCard(QWidget* parent = nullptr) : QFrame(parent) {
-        // 半透明悬浮窗上 QSS 背景经常不画，必须自绘 + StyledBackground。
-        setAttribute(Qt::WA_StyledBackground, true);
-        setAttribute(Qt::WA_TransparentForMouseEvents);
-        setAutoFillBackground(false);
-        setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-    }
-
-protected:
-    void paintEvent(QPaintEvent*) override {
-        QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing, true);
-        p.setPen(QPen(QColor(255, 255, 255, 52), 1.0));
-        p.setBrush(QColor(96, 98, 106, 150));
-        p.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 6.0, 6.0);
-    }
-};
-
 class LeafHudBounds final : public QWidget {
 public:
     explicit LeafHudBounds(QWidget* parent = nullptr) : QWidget(parent) {
@@ -1265,25 +1245,28 @@ public:
     // Returns false when the visible overlay content is unchanged (skip delete/rebuild).
     bool setRules(const QVector<LeafGiftRule>& rules) {
         const QString sig = overlayRulesSignature(rules);
-        if (sig == appliedSig_ && lay_ && lay_->count() > 0) return false;
+        if (sig == appliedSig_ && !cards_.isEmpty()) return false;
         appliedSig_ = sig;
         releaseHeavyResources();
         // Immediate delete while still parented. setParent(nullptr)+deleteLater turns
         // translucent overlay cards into transient top-level windows mid-paint and has
         // AV'd Pages (0xc0000005) when「添加规则」rebuilds the strip during live gifts.
-        while (QLayoutItem* item = lay_->takeAt(0)) {
-            if (QWidget* w = item->widget()) {
-                w->hide();
-                delete w;
-            }
-            delete item;
+        for (const auto& entry : std::as_const(cards_)) {
+            if (!entry.second) continue;
+            entry.second->hide();
+            delete entry.second.data();
         }
+        cards_.clear();
+        while (QLayoutItem* item = lay_->takeAt(0)) delete item;
         iconRows_.clear();
         ++loadGen_;
         int shown = 0;
+        QHash<QString, int> occurrences;
         for (const LeafGiftRule& r : rules) {
-            if (normalizeLeafGiftName(r.gift).isEmpty()) continue;
-            auto* card = new LeafOverlayRuleCard(this);
+            const auto gift = normalizeLeafGiftName(r.gift);
+            if (gift.isEmpty()) continue;
+            auto* card = new OverlayRuleCard(this);
+            card->setAttribute(Qt::WA_TransparentForMouseEvents);
             card->setFixedWidth(kRulesStripFixedW - 12);
             auto* hl = new QHBoxLayout(card);
             hl->setContentsMargins(8, 5, 8, 5);
@@ -1316,11 +1299,16 @@ public:
             hl->addLayout(col, 1);
             card->setMinimumHeight(32);
             lay_->addWidget(card, 0, Qt::AlignTop);
+            const int occurrence = ++occurrences[gift];
+            const auto id = occurrence == 1 ? QStringLiteral("gift:") + gift
+                                           : QStringLiteral("gift-copy:%1:%2").arg(occurrence).arg(gift);
+            cards_.append({id, card});
             iconRows_.append({icon, r.gift});
             ++shown;
         }
         if (shown == 0) {
-            auto* tip = new LeafOverlayRuleCard(this);
+            auto* tip = new OverlayRuleCard(this);
+            tip->setAttribute(Qt::WA_TransparentForMouseEvents);
             tip->setFixedWidth(kRulesStripFixedW - 12);
             auto* tipLay = new QVBoxLayout(tip);
             tipLay->setContentsMargins(8, 6, 8, 6);
@@ -1333,11 +1321,24 @@ public:
             tipLay->addWidget(tipLbl);
             tip->setMinimumHeight(28);
             lay_->addWidget(tip, 0, Qt::AlignTop);
+            cards_.append({QStringLiteral("empty-rules"), tip});
         }
         lay_->addStretch(1);
         updateGeometry();
         scheduleDeferredIconLoads();
         return true;
+    }
+
+    QList<ScreenFloatingCard> floatingCards(QPoint anchor, bool visible) {
+        QList<ScreenFloatingCard> items;
+        anchor += QPoint(lay_->contentsMargins().left(), lay_->contentsMargins().top());
+        for (const auto& entry : std::as_const(cards_)) {
+            if (!entry.second) continue;
+            auto* card = entry.second.data();
+            items.append({entry.first, card, this, anchor, visible});
+            anchor.ry() += qMax(card->minimumHeight(), card->sizeHint().height()) + lay_->spacing();
+        }
+        return items;
     }
 
     void scheduleDeferredIconLoads() {
@@ -1414,6 +1415,7 @@ private:
 
     QVBoxLayout* lay_ = nullptr;
     QVector<IconRow> iconRows_;
+    QList<QPair<QString, QPointer<OverlayRuleCard>>> cards_;
     quint64 loadGen_ = 0;
     QString appliedSig_;
     bool dragging_ = false;
@@ -3799,7 +3801,7 @@ protected:
     }
 
     void mousePressEvent(QMouseEvent* event) override {
-        if (event->button() != Qt::LeftButton) return;
+        if (event->button() != Qt::LeftButton || property("bigScreenFloatingCard").toBool()) return;
         dragging_ = true;
         dragOffset_ = event->pos();
         setCursor(Qt::ClosedHandCursor);
@@ -3926,10 +3928,18 @@ public:
 
     LeafCanvas* canvas() const { return canvas_; }
 
+    QList<ScreenFloatingCard> screenFloatingCards() const override {
+        const bool visible = !canvas_->faceShieldEditing();
+        auto cards = rulesStrip_->floatingCards(content()->pos() + rulesPos_, visible);
+        cards.append({QStringLiteral("stats"), statsHud_, content(), content()->pos() + statsPos_, visible});
+        return cards;
+    }
+
     void setGiftRules(const QVector<LeafGiftRule>& rules) {
         if (!rulesStrip_) return;
         if (!rulesStrip_->setRules(rules)) return;
         layoutOverlayHuds();
+        if (onFloatingCardsChanged) onFloatingCardsChanged();
     }
 
     void releaseHeavyResources() {
@@ -3958,12 +3968,15 @@ public:
                 rulesPos_ = QPoint(area.left(), area.top());
                 rulesPosReady_ = true;
             }
-            rulesPos_ = clampHudPos(rulesPos_, rulesStrip_->size());
-            rulesStrip_->move(rulesPos_);
-            rulesStrip_->show();
+            if (isEmbedded()) {
+                rulesStrip_->hide();
+            } else {
+                rulesPos_ = clampHudPos(rulesPos_, rulesStrip_->size());
+                rulesStrip_->move(rulesPos_);
+                rulesStrip_->show();
+            }
         }
         if (statsHud_) {
-            statsHud_->show();
             refreshStatsHud();
         }
         raiseHudStack();
@@ -3974,6 +3987,7 @@ public:
         statsHud_->setStats(canvas_->todayAdded(), canvas_->pendingSpawnCount(),
                             canvas_->remainingCount(), canvas_->todayCleared());
         statsHud_->adjustSize();
+        if (statsHud_->parentWidget() != content() || canvas_->faceShieldEditing()) return;
         const QRect area = hudBoundArea();
         if (!statsPosReady_) {
             statsPos_ = QPoint(std::max(area.left(), area.right() - statsHud_->width() + 1),
@@ -4054,7 +4068,7 @@ protected:
             && rulesStrip_->geometry().contains(contentLocal)) {
             return true;
         }
-        if (statsHud_ && statsHud_->isVisible()
+        if (statsHud_ && statsHud_->parentWidget() == content() && statsHud_->isVisible()
             && statsHud_->geometry().contains(contentLocal)) {
             return true;
         }
@@ -4072,7 +4086,7 @@ protected:
 
     void onContentGeometryWhileResizing() override {
         if (canvas_) canvas_->commitViewport(content()->rect());
-        if (statsHud_ && statsHud_->isVisible()) {
+        if (statsHud_ && statsHud_->parentWidget() == content() && statsHud_->isVisible()) {
             statsPos_ = clampHudPos(statsHud_->pos(), statsHud_->size());
             statsHud_->move(statsPos_);
         }
@@ -4108,7 +4122,7 @@ private:
         // Canvas bottom → bounds → stats → gift rules (cards above counter).
         if (canvas_) canvas_->lower();
         if (hudBounds_) hudBounds_->raise();
-        if (statsHud_) statsHud_->raise();
+        if (statsHud_ && statsHud_->parentWidget() == content()) statsHud_->raise();
         if (rulesStrip_) rulesStrip_->raise();
     }
 
@@ -4175,6 +4189,7 @@ private:
         });
         refreshEditMutex();
         layoutOverlayHuds();
+        if (onFloatingCardsChanged) onFloatingCardsChanged();
         update();
     }
 

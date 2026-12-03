@@ -47,6 +47,12 @@ const (
 )
 
 const (
+	OpSongRequestQueue        = "song_request.queue"
+	OpToolSongRequestGet      = "tool.song_request.get"
+	OpToolSongRequestComplete = "tool.song_request.complete"
+)
+
+const (
 	DefaultPipeName = `\\.\pipe\liveaio-core`
 	DefaultTCPAddr  = "127.0.0.1:19877"
 )

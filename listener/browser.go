@@ -23,6 +23,7 @@ import (
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/cdproto/runtime"
+	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 )
 
@@ -58,8 +59,8 @@ type BrowserSession struct {
 	jobQ    chan sessJob
 
 	// Windows Job Object + pid so Close/process-exit reaps the whole Chrome tree.
-	chromeJob  *chromeJob
-	browserPID atomic.Int32
+	chromeJob   *chromeJob
+	browserPID  atomic.Int32
 	userDataDir string // per-session temp profile; removed on Close
 }
 
@@ -920,20 +921,59 @@ func extractEnterFromPage(ctx context.Context) (*EnterInfo, error) {
 }
 
 const loginURL = "https://www.douyin.com/"
+const loginConfirmWorld = "liveaio-login"
+const loginConfirmBinding = "__liveaioConfirmLogin"
 
 const loginConfirmJS = `(() => {
-    const inject = () => {
-        if (document.getElementById('__dy_login_btn__')) return;
-        const btn = document.createElement('div');
-        btn.id = '__dy_login_btn__';
-        btn.style.cssText = 'position:fixed;bottom:30px;right:30px;z-index:999999;background:#fe2c55;color:#fff;font-size:16px;font-weight:bold;padding:14px 28px;border-radius:8px;cursor:pointer;box-shadow:0 4px 12px rgba(0,0,0,0.3);user-select:none;';
-        btn.innerText = '\u2705  \u6211\u5df2\u5b8c\u6210\u767b\u5f55';
-        btn.onclick = () => { window.__LOGIN_DONE__ = true; btn.innerText = '\u23f3 \u4fdd\u5b58\u4e2d...'; btn.style.background = '#888'; };
-        document.body.appendChild(btn);
+    if (window !== window.top) return;
+    const btn = document.createElement('button');
+    btn.id = '__dy_login_btn__';
+    btn.type = 'button';
+    btn.style.cssText = 'position:fixed;bottom:30px;right:30px;z-index:2147483647;background:#fe2c55;color:#fff;font-size:16px;font-weight:bold;padding:14px 28px;border:0;border-radius:8px;cursor:pointer;box-shadow:0 4px 12px rgba(0,0,0,0.3);';
+    const reset = () => {
+        btn.disabled = false;
+        btn.textContent = '✅ 我已完成登录';
+        btn.style.background = '#fe2c55';
     };
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', inject);
-    else inject();
+    window.__liveaioResetLogin = reset;
+    btn.addEventListener('click', (event) => {
+        if (!event.isTrusted || btn.disabled) return;
+        btn.disabled = true;
+        btn.textContent = '⏳ 保存中...';
+        btn.style.background = '#888';
+        window.__liveaioConfirmLogin('');
+    });
+    reset();
+    const inject = () => {
+        const root = document.documentElement;
+        if (!root) return;
+        observer.observe(root, {childList: true});
+        if (btn.parentNode !== root) root.appendChild(btn);
+    };
+    const observer = new MutationObserver(inject);
+    observer.observe(document, {childList: true});
+    inject();
 })();`
+
+func installLoginConfirmation(ctx context.Context) (<-chan runtime.ExecutionContextID, error) {
+	confirmed := make(chan runtime.ExecutionContextID, 1)
+	chromedp.ListenTarget(ctx, func(event any) {
+		if binding, ok := event.(*runtime.EventBindingCalled); ok && binding.Name == loginConfirmBinding {
+			select {
+			case confirmed <- binding.ExecutionContextID:
+			default:
+			}
+		}
+	})
+	err := chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		if err := runtime.AddBinding(loginConfirmBinding).WithExecutionContextName(loginConfirmWorld).Do(ctx); err != nil {
+			return err
+		}
+		_, err := page.AddScriptToEvaluateOnNewDocument(loginConfirmJS).WithWorldName(loginConfirmWorld).Do(ctx)
+		return err
+	}))
+	return confirmed, err
+}
 
 // DoLogin opens a headed system browser for Douyin login and saves state.json.
 func DoLogin(root string) error {
@@ -948,39 +988,42 @@ func DoLogin(root string) error {
 	defer sess.Close()
 
 	path := statePath(root)
-	if err := chromedp.Run(sess.Ctx,
-		chromedp.Evaluate(loginConfirmJS, nil),
-		chromedp.Navigate(loginURL),
-		chromedp.Evaluate(loginConfirmJS, nil),
-	); err != nil {
+	confirmed, err := installLoginConfirmation(sess.Ctx)
+	if err != nil {
+		return fmt.Errorf("安装登录确认按钮：%w", err)
+	}
+	if err := chromedp.Run(sess.Ctx, chromedp.Navigate(loginURL)); err != nil {
 		return fmt.Errorf("打开抖音登录页：%w", err)
 	}
 
+	tab := chromedp.FromContext(sess.Ctx)
+	check := time.NewTicker(time.Second)
+	defer check.Stop()
 	for {
-		var done bool
-		err := chromedp.Run(sess.Ctx, chromedp.Evaluate(`window.__LOGIN_DONE__ === true`, &done))
-		if err != nil {
-			return fmt.Errorf("登录页面已关闭或无法访问：%w", err)
-		}
-		if done {
-			time.Sleep(time.Second)
+		select {
+		case world := <-confirmed:
+			select {
+			case <-sess.Ctx.Done():
+				return fmt.Errorf("登录页面已关闭")
+			case <-time.After(time.Second):
+			}
 			if err := saveStorageState(sess.Ctx, path); err != nil {
 				return fmt.Errorf("保存 state.json：%w", err)
 			}
 			if sessionOK(path) {
 				return nil
 			}
-			_ = chromedp.Run(sess.Ctx, chromedp.Evaluate(`(() => {
-				window.__LOGIN_DONE__ = false;
-				const btn = document.getElementById('__dy_login_btn__');
-				if (btn) { btn.innerText = '\u2705  \u6211\u5df2\u5b8c\u6210\u767b\u5f55'; btn.style.background = '#fe2c55'; }
-			})()`, nil))
-			continue
-		}
-		select {
+			// If the page was replaced, its new button already starts enabled.
+			_ = chromedp.Run(sess.Ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+				_, _, err := runtime.Evaluate("window.__liveaioResetLogin?.()").WithContextID(world).Do(ctx)
+				return err
+			}))
 		case <-sess.Ctx.Done():
 			return fmt.Errorf("登录页面已关闭")
-		case <-time.After(500 * time.Millisecond):
+		case <-check.C:
+			if _, err := target.GetTargetInfo().WithTargetID(tab.Target.TargetID).Do(cdp.WithExecutor(sess.Ctx, tab.Browser)); err != nil {
+				return fmt.Errorf("登录页面已关闭或无法访问：%w", err)
+			}
 		}
 	}
 }

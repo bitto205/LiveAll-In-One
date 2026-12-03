@@ -38,5 +38,6 @@ aqtinstall.log
 build/
 # clangd 用 .clangd → build/cmake/all；勿在仓库根落 compile_commands.json
 compile_commands.json
-# 本地临时目录；包内 *_test.go 仍放各包目录（go test 要求）
+# 本地临时测试、联调脚本和夹具
 /test/
+/doc

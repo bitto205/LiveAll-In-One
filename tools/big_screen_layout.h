@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QMap>
 #include <QRect>
 #include <QString>
 #include <QUuid>
@@ -11,6 +12,7 @@ namespace liveaio::tools {
 struct BigScreenComponent {
     QString tool;
     QRect rect;
+    QMap<QString, QPoint> cards{};
 };
 
 // Component rectangles are local to bounds. List order is back to front.
@@ -25,7 +27,8 @@ struct BigScreenLayout {
 
     static bool supportsTool(const QString& tool) {
         return tool == QLatin1String("danmu") || tool == QLatin1String("overtime")
-            || tool == QLatin1String("leaf") || tool == QLatin1String("lyrics");
+            || tool == QLatin1String("leaf") || tool == QLatin1String("lyrics")
+            || tool == QLatin1String("song_request");
     }
 
     bool containsTool(const QString& tool) const {
@@ -53,8 +56,15 @@ struct BigScreenLayout {
     QVariantMap toConfig() const {
         QVariantList layers;
         for (const auto& component : components) {
-            layers.append(QVariantMap{{QStringLiteral("tool"), component.tool},
-                                      {QStringLiteral("rect"), packRect(component.rect)}});
+            QVariantMap layer{{QStringLiteral("tool"), component.tool},
+                              {QStringLiteral("rect"), packRect(component.rect)}};
+            QVariantMap cards;
+            for (auto it = component.cards.cbegin(); it != component.cards.cend(); ++it) {
+                cards.insert(it.key(), QVariantMap{{QStringLiteral("x"), it.value().x()},
+                                                   {QStringLiteral("y"), it.value().y()}});
+            }
+            if (!cards.isEmpty()) layer.insert(QStringLiteral("cards"), cards);
+            layers.append(layer);
         }
         return {{QStringLiteral("id"), id}, {QStringLiteral("name"), name},
                 {QStringLiteral("bounds"), packRect(bounds)}, {QStringLiteral("layers"), layers},
@@ -76,7 +86,16 @@ struct BigScreenLayout {
             const auto tool = item.value(QStringLiteral("tool")).toString();
             const auto rect = unpackRect(item.value(QStringLiteral("rect")));
             if (supportsTool(tool) && !layout.containsTool(tool) && rect.isValid()) {
-                layout.components.append(BigScreenComponent{tool, rect});
+                BigScreenComponent component{tool, rect};
+                const auto cards = item.value(QStringLiteral("cards")).toMap();
+                for (auto it = cards.cbegin(); it != cards.cend(); ++it) {
+                    const auto point = it.value().toMap();
+                    if (point.contains(QStringLiteral("x")) && point.contains(QStringLiteral("y"))) {
+                        component.cards.insert(it.key(), QPoint(point.value(QStringLiteral("x")).toInt(),
+                                                               point.value(QStringLiteral("y")).toInt()));
+                    }
+                }
+                layout.components.append(component);
             }
         }
         return layout;
@@ -100,8 +119,10 @@ inline BigScreenLayout combineBigScreens(const BigScreenLayout& first,
     merged.components.clear();
     for (const auto* layout : {&target, &source}) {
         const QPoint offset = layout->bounds.topLeft() - merged.bounds.topLeft();
-        for (const auto& component : layout->components) {
-            merged.components.append(BigScreenComponent{component.tool, component.rect.translated(offset)});
+        for (auto component : layout->components) {
+            component.rect.translate(offset);
+            for (auto& position : component.cards) position += offset;
+            merged.components.append(std::move(component));
         }
     }
     return merged;
